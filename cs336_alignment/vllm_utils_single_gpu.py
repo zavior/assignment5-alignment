@@ -111,6 +111,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import torch
 
@@ -152,7 +153,27 @@ class VLLMServer:
     enforce_eager: bool = True
 
     enable_sleep_mode: bool = True
-    weight_transfer_backend: str = "ipc"   # "nccl" only for a real 2-GPU box
+    # "disk": save_pretrained + /collective_rpc reload_weights. The only
+    #         option on WSL2, where legacy CUDA IPC is unsupported by the
+    #         platform (NVIDIA's CUDA-on-WSL guide lists it as not supported),
+    #         and NCCL cannot put two ranks on one device.
+    # "ipc":  CUDA IPC, same GPU, native Linux only.
+    # "nccl": separate GPUs.
+    weight_transfer_backend: str = "disk"
+    # disk backend only: scratch directory that every sync overwrites and that
+    # reload_weights is pointed at. It is created on demand -- nothing needs to
+    # be downloaded into it, because save_pretrained writes both the weights
+    # and the config. On WSL2 keep it inside the Linux filesystem (/home/...),
+    # never under /mnt/c: a 3 GB write per step across the 9p mount is
+    # unusable. /dev/shm/<name> is better still -- tmpfs, so the write stays in
+    # host RAM and costs no SSD wear, at the price of ~3 GB of RAM.
+    live_model_dir: str | None = None
+    # Level 1 keeps the old weights in host RAM and reload_weights overwrites
+    # them. Level 2 discards them, which frees more and needs no host RAM --
+    # but then a wake WITHOUT a following reload leaves uninitialised weight
+    # buffers and the engine generates garbage, so only use 2 if every rollout
+    # syncs. Level 1 has no such trap.
+    sleep_level: int = 1
 
     launch_server: bool = True
     startup_timeout: int = 600
@@ -165,6 +186,7 @@ class VLLMServer:
         self.process = None
         self.weight_sync_group = None     # NCCL path only
         self._ipc_ready = False
+        self._disk_ready = False
         # Which parts of the engine currently hold GPU memory. A bool is not
         # enough: /wake_up takes tags, and the staged wake below brings the
         # weights back WITHOUT the KV pool so that a weight sync has room.
@@ -244,13 +266,15 @@ class VLLMServer:
         return bool(response.get("is_sleeping", False))
 
     @contextlib.contextmanager
-    def awake(self, sleep_level: int = 1):
+    def awake(self, sleep_level: int | None = None):
         """Hold the whole engine on the GPU, then hand the card back.
 
         For the rollout path prefer staged_rollout(): waking the KV pool
         before the weight sync is what makes IPC handle creation run out of
         memory on a 16 GB card.
         """
+        if sleep_level is None:
+            sleep_level = self.sleep_level
         self.wake_up()
         try:
             yield self
@@ -258,7 +282,7 @@ class VLLMServer:
             self.sleep(sleep_level)
 
     @contextlib.contextmanager
-    def staged_rollout(self, sleep_level: int = 1):
+    def staged_rollout(self, sleep_level: int | None = None):
         """Wake weights only, yield for the sync, then build the KV pool.
 
         The order matters on one GPU. Creating a CUDA IPC handle is a driver
@@ -274,6 +298,8 @@ class VLLMServer:
                 stage.open_kv_cache()                # now build it
                 completions = server.generate_completions(...)
         """
+        if sleep_level is None:
+            sleep_level = self.sleep_level
         self.wake_up(tags=["weights"])
 
         class _Stage:
@@ -302,14 +328,26 @@ class VLLMServer:
         if not isinstance(policy_device, str):
             policy_device = str(next(policy_device.parameters()).device)
 
+        if self.weight_transfer_backend == "disk":
+            if not self.live_model_dir:
+                raise ValueError(
+                    "The disk backend needs live_model_dir: a scratch path for "
+                    "the weights, e.g. '/dev/shm/policy_live'."
+                )
+            Path(self.live_model_dir).mkdir(parents=True, exist_ok=True)
+            self._disk_ready = True
+            logger.info("Disk weight sync ready: %s", self.live_model_dir)
+            return None
+
         if self.weight_transfer_backend == "nccl":
             self.weight_sync_group = init_weight_sync_nccl(self.base_url, policy_device)
             return self.weight_sync_group
 
         if self.weight_transfer_backend != "ipc":
             raise ValueError(
-                f"Unsupported backend {self.weight_transfer_backend!r}; "
-                "use 'ipc' (one GPU) or 'nccl' (separate GPUs)."
+                f"Unsupported backend {self.weight_transfer_backend!r}; use "
+                "'disk' (one GPU, works on WSL2), 'ipc' (one GPU, native Linux) "
+                "or 'nccl' (separate GPUs)."
             )
 
         _check_allocator_compatible_with_ipc()
@@ -324,6 +362,17 @@ class VLLMServer:
         return None
 
     def sync_policy_weights(self, policy: torch.nn.Module) -> None:
+        if self.weight_transfer_backend == "disk":
+            if not self._disk_ready:
+                raise RuntimeError("Call init_weight_sync before sync_policy_weights.")
+            if "weights" not in self._awake_tags:
+                raise RuntimeError(
+                    "Engine weight buffers are not allocated; wake them first "
+                    "(server.wake_up(tags=['weights']) or staged_rollout())."
+                )
+            sync_policy_weights_disk(policy, self.base_url, self.live_model_dir)
+            return
+
         if self.weight_transfer_backend == "nccl":
             if self.weight_sync_group is None:
                 raise RuntimeError("Call init_weight_sync before sync_policy_weights.")
@@ -447,7 +496,7 @@ def start_server(
     max_num_seqs: int = 16,
     enforce_eager: bool = True,
     enable_sleep_mode: bool = True,
-    weight_transfer_backend: str = "ipc",
+    weight_transfer_backend: str = "disk",
     extra_args: list[str] | None = None,
 ) -> subprocess.Popen:
     env = os.environ.copy()
@@ -455,8 +504,13 @@ def start_server(
     env["VLLM_SERVER_DEV_MODE"] = "1"
     env["VLLM_LOGGING_LEVEL"] = logging_level
     if weight_transfer_backend == "ipc":
+        # Only the ipc backend ships pickles over HTTP. The disk backend does
+        # not, so it does not need this and is the safer of the two.
         env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
 
+    # The disk backend needs nothing special at startup: reload_weights takes
+    # a weights_path, so the engine starts from model_id as usual and we point
+    # each reload at the directory we just wrote.
     command = [
         "vllm",
         "serve",
@@ -476,11 +530,13 @@ def start_server(
         "1",
         "--max-num-seqs",
         str(max_num_seqs),
-        "--weight-transfer-config",
-        json.dumps({"backend": weight_transfer_backend}),
         "--load-format",
         load_format,
     ]
+    if weight_transfer_backend in ("ipc", "nccl"):
+        # Only vLLM's own transfer engines need this; the disk backend goes
+        # through /collective_rpc instead.
+        command += ["--weight-transfer-config", json.dumps({"backend": weight_transfer_backend})]
     if max_model_len is not None:
         command += ["--max-model-len", str(max_model_len)]
     if enforce_eager:
@@ -563,7 +619,67 @@ def generate_completions(
     return completions
 
 
-# -- IPC weight sync (single GPU, vLLM 0.19.1) ----------------------------
+# -- Disk weight sync (works on WSL2) ------------------------------------
+
+
+_WEIGHT_FILE_PATTERNS = (
+    "*.safetensors",
+    "*.safetensors.index.json",
+    "*.bin",
+    "*.bin.index.json",
+)
+
+
+def _overwrite_policy_dir(policy: torch.nn.Module, live_dir: str) -> None:
+    """Write current policy weights over live_dir, clearing stale shards first.
+
+    Clearing matters: the published OLMo-2 checkpoint is fp32 and may be
+    sharded across several safetensors files with an index, while saving a
+    bf16 policy produces a single smaller file. A leftover index pointing at
+    shards that no longer exist makes the loader fail, or worse, load a
+    mixture of old and new weights.
+    """
+    target = Path(live_dir)
+    for pattern in _WEIGHT_FILE_PATTERNS:
+        for stale in target.glob(pattern):
+            stale.unlink()
+    policy.save_pretrained(target, safe_serialization=True)
+
+
+def sync_policy_weights_disk(policy: torch.nn.Module, vllm_base_url: str, live_dir: str) -> None:
+    """Push policy weights by writing them out and reloading them in place.
+
+    Slower than CUDA IPC -- the weights go GPU -> host -> disk -> GPU instead
+    of GPU -> GPU -- but it is the only route on WSL2, where the platform does
+    not implement legacy CUDA IPC.
+
+    The engine must already have its weight buffers allocated (wake_up with
+    the "weights" tag), since reload_weights loads in place.
+    """
+    _overwrite_policy_dir(policy, live_dir)
+
+    _http_json("POST", f"{vllm_base_url}/pause", timeout=60)
+    try:
+        # /collective_rpc only forwards string args and kwargs, so a path is
+        # exactly what fits. is_checkpoint_format defaults to True, which is
+        # what save_pretrained produces, so it is left alone.
+        _http_json(
+            "POST",
+            f"{vllm_base_url}/collective_rpc",
+            {"method": "reload_weights", "kwargs": {"weights_path": str(live_dir)}},
+            timeout=600,
+        )
+    except Exception:
+        logger.exception(
+            "reload_weights failed; engine left paused and possibly holding "
+            "half-loaded weights. Do not generate before a successful retry."
+        )
+        raise
+    _http_json("POST", f"{vllm_base_url}/reset_prefix_cache", timeout=60)
+    _http_json("POST", f"{vllm_base_url}/resume", timeout=60)
+
+
+# -- IPC weight sync (single GPU, native Linux only) ----------------------
 
 
 def sync_policy_weights_ipc(policy: torch.nn.Module, vllm_base_url: str) -> None:
