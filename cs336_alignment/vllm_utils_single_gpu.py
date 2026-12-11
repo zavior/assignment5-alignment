@@ -116,6 +116,9 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# /wake_up 接受的 tag，顺序无关
+WAKE_TAGS = ("weights", "kv_cache")
+
 
 @dataclass
 class VLLMCompletion:
@@ -162,7 +165,10 @@ class VLLMServer:
         self.process = None
         self.weight_sync_group = None     # NCCL path only
         self._ipc_ready = False
-        self._sleeping = False
+        # Which parts of the engine currently hold GPU memory. A bool is not
+        # enough: /wake_up takes tags, and the staged wake below brings the
+        # weights back WITHOUT the KV pool so that a weight sync has room.
+        self._awake_tags: set[str] = set(WAKE_TAGS)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -201,34 +207,84 @@ class VLLMServer:
         every parameter must be resent before the next generate. We do send
         all of them each sync, so level=2 is viable; level=1 has more mileage.
         """
-        if not self.enable_sleep_mode or self._sleeping:
+        if not self.enable_sleep_mode or not self._awake_tags:
             return
         _http_json("POST", f"{self.base_url}/sleep?level={level}", timeout=300)
-        self._sleeping = True
+        self._awake_tags.clear()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        if not self.enable_sleep_mode or not self._sleeping:
+        """Bring back some or all of the engine's GPU memory.
+
+        tags=None wakes everything. tags=["weights"] reallocates only the
+        parameter buffers, leaving the KV pool unbuilt -- that is the state a
+        weight sync wants, because the pool is the biggest single block and it
+        is useless until generation starts.
+
+        State is tracked per tag. With a single bool, a second partial wake
+        would early-return and the KV pool would silently never be built.
+        """
+        if not self.enable_sleep_mode:
+            return
+        target = set(WAKE_TAGS) if tags is None else set(tags)
+        unknown = target - set(WAKE_TAGS)
+        if unknown:
+            raise ValueError(f"Unknown wake tags {sorted(unknown)}; expected {list(WAKE_TAGS)}.")
+        missing = target - self._awake_tags
+        if not missing:
             return
         url = f"{self.base_url}/wake_up"
-        if tags:
-            url += "?" + "&".join(f"tags={tag}" for tag in tags)
+        if missing != set(WAKE_TAGS):
+            url += "?" + "&".join(f"tags={tag}" for tag in sorted(missing))
         _http_json("POST", url, timeout=600)
-        self._sleeping = False
+        self._awake_tags |= missing
 
     def is_sleeping(self) -> bool:
+        """Ask the server, rather than trusting the local flag."""
         response = _http_json("GET", f"{self.base_url}/is_sleeping", timeout=10)
         return bool(response.get("is_sleeping", False))
 
     @contextlib.contextmanager
     def awake(self, sleep_level: int = 1):
-        """Hold the engine on the GPU, then hand the card back.
+        """Hold the whole engine on the GPU, then hand the card back.
 
-        Weight sync must happen inside this block: IPC writes into the
-        worker's resident parameters, which are on the host while asleep.
+        For the rollout path prefer staged_rollout(): waking the KV pool
+        before the weight sync is what makes IPC handle creation run out of
+        memory on a 16 GB card.
         """
         self.wake_up()
         try:
             yield self
+        finally:
+            self.sleep(sleep_level)
+
+    @contextlib.contextmanager
+    def staged_rollout(self, sleep_level: int = 1):
+        """Wake weights only, yield for the sync, then build the KV pool.
+
+        The order matters on one GPU. Creating a CUDA IPC handle is a driver
+        operation that needs a little free device memory of its own, so if the
+        KV pool is already allocated when the trainer calls reduce_tensor, the
+        card can be at exactly 0 bytes free and the handle creation fails with
+        cudaErrorMemoryAllocation -- an OOM raised inside _share_cuda_(),
+        nowhere near a tensor allocation.
+
+        Usage:
+            with server.staged_rollout() as stage:
+                server.sync_policy_weights(policy)   # pool not built yet
+                stage.open_kv_cache()                # now build it
+                completions = server.generate_completions(...)
+        """
+        self.wake_up(tags=["weights"])
+
+        class _Stage:
+            def __init__(self, server: "VLLMServer") -> None:
+                self._server = server
+
+            def open_kv_cache(self) -> None:
+                self._server.wake_up(tags=["kv_cache"])
+
+        try:
+            yield _Stage(self)
         finally:
             self.sleep(sleep_level)
 
@@ -256,6 +312,7 @@ class VLLMServer:
                 "use 'ipc' (one GPU) or 'nccl' (separate GPUs)."
             )
 
+        _check_allocator_compatible_with_ipc()
         device = torch.device(policy_device)
         if device.type != "cuda":
             raise RuntimeError(f"IPC transfer needs a CUDA policy device, got {policy_device}.")
@@ -275,10 +332,10 @@ class VLLMServer:
 
         if not self._ipc_ready:
             raise RuntimeError("Call init_weight_sync before sync_policy_weights.")
-        if self._sleeping:
+        if "weights" not in self._awake_tags:
             raise RuntimeError(
-                "Engine is asleep. IPC writes into the worker's resident "
-                "parameters, so wake it (use `with server.awake():`) first."
+                "Engine weights are not resident. IPC writes into the worker's "
+                "parameter buffers, so wake them first: server.wake_up(tags=['weights'])."
             )
         sync_policy_weights_ipc(policy, self.base_url)
 
@@ -290,9 +347,11 @@ class VLLMServer:
         sampling_params: dict,
         batch_size: int | None = None,
     ) -> list[VLLMCompletion]:
-        if self._sleeping:
+        missing = set(WAKE_TAGS) - self._awake_tags
+        if missing:
             raise RuntimeError(
-                "Engine is asleep; wrap generation in `with server.awake():`."
+                f"Engine is not ready to generate (missing: {sorted(missing)}). "
+                "Wake it fully, or call stage.open_kv_cache() after the sync."
             )
         return generate_completions(
             vllm_base_url=self.base_url,
@@ -332,6 +391,24 @@ def _enable_insecure_serialization() -> None:
             "Set VLLM_ALLOW_INSECURE_SERIALIZATION=1 in this process: IPC "
             "handles are pickled over HTTP. Keep the vLLM port on localhost."
         )
+
+
+def _check_allocator_compatible_with_ipc() -> None:
+    """expandable_segments 和 CUDA IPC 不兼容，提前拦住。
+
+    PyTorch 的 expandable_segments 走的是虚拟内存 API(cuMemCreate/cuMemMap)，
+    而 cudaIpcGetMemHandle 只认 cudaMalloc 出来的分配，两者凑一起 reduce_tensor
+    会失败。值得专门检查，是因为 PyTorch 自己的 OOM 报错里会建议你打开
+    expandable_segments —— 在 colocate + IPC 的场景下这个建议是错的。
+    """
+    for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+        value = os.environ.get(name, "")
+        if "expandable_segments:true" in value.lower().replace(" ", ""):
+            raise RuntimeError(
+                f"{name} 里开了 expandable_segments:True，它和 CUDA IPC 权重同步不兼容"
+                "(cudaIpcGetMemHandle 不支持虚拟内存 API 的分配)。"
+                "请去掉这个设置；PyTorch OOM 消息里的那条建议在这个场景下不适用。"
+            )
 
 
 def _import_ipc_api():
