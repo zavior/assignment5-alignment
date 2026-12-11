@@ -1,0 +1,477 @@
+import torch
+from cs336_alignment.checkpoint import get_model_and_tokenizer
+from cs336_alignment import drgrpo_grader
+from transformers import PreTrainedTokenizer, PreTrainedModel
+from torch.nn.utils.rnn import pad_sequence
+from typing import Callable, Literal
+import swanlab, logging, json
+from vllm_utils_single_gpu import VLLMServer
+import numpy as np
+
+def tokenize_prompt_and_output(prompt_strs, output_strs, tokenizer):
+    # 两次批量分词（Rust 端并行），不建 tensor，直接拿 list[list[int]]
+    prompt_ids = tokenizer(prompt_strs, add_special_tokens=False)["input_ids"]
+    output_ids = tokenizer(output_strs, add_special_tokens=False)["input_ids"]
+
+    seqs = [torch.tensor(p + o, dtype=torch.long) for p, o in zip(prompt_ids, output_ids)]
+    prompt_lens = torch.tensor([len(p) for p in prompt_ids])
+    seq_lens = torch.tensor([len(s) for s in seqs])
+
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    full = pad_sequence(seqs, batch_first=True, padding_value=pad_id)  # (B, L_max)
+
+    input_ids = full[:, :-1]
+    labels = full[:, 1:]
+
+    # labels[:, j] 对应 full 的位置 j+1；response 在 full 中占 [P, L)
+    pos = torch.arange(1, full.size(1)).unsqueeze(0)          # (1, L_max-1)
+    response_mask = (pos >= prompt_lens[:, None]) & (pos < seq_lens[:, None])
+
+    return {"input_ids": input_ids, "labels": labels, "response_mask": response_mask}
+
+# def tokenize_prompt_and_output(
+#     prompt_strs: list[str],     
+#     output_strs: list[str],     
+#     tokenizer: PreTrainedTokenizer, ) -> dict[str, torch.Tensor]:
+
+#     concat_str = [p + o for p, o in zip(prompt_strs, output_strs)]
+
+#     # print("Prompt Strings:", prompt_strs)
+#     # print("Output Strings:", output_strs)
+#     # print("Concatenated Strings:", concat_str)
+
+#     tokenized_concat = tokenizer(concat_str, padding=True, truncation=True, return_tensors="pt")
+#     # tokenized_prompt = tokenizer(prompt_strs, padding=True, truncation=True, return_tensors="pt")
+#     # tokenized_output = tokenizer(output_strs, padding=True, truncation=True, return_tensors="pt")
+
+#     # print("Tokenized Concatenated:", tokenized_concat)
+
+#     out ={"input_ids" : tokenized_concat["input_ids"][..., :-1],}
+    
+#     out["labels"] = tokenized_concat["input_ids"][..., 1:]  # Shift labels to the right for causal language modeling
+    
+#     out["response_mask"] = torch.zeros_like(out["labels"], dtype=torch.bool)
+#     for i, (prompt, output) in enumerate(zip(prompt_strs, output_strs)):
+#         prompt_len = len(tokenizer(prompt, padding=True, truncation=True, return_tensors="pt")["input_ids"][0])
+#         output_len = len(tokenizer(output, padding=True, truncation=True, return_tensors="pt")["input_ids"][0])
+#         out["response_mask"][i, prompt_len - 1 : prompt_len + output_len - 1] = 1
+
+#     return out
+
+def get_response_log_probs(
+    model: PreTrainedModel,
+    input_ids: torch.Tensor,
+    labels: torch.Tensor,
+    return_token_entropy: bool = False, ) -> dict[str, torch.Tensor]:
+    logits = model(input_ids).logits  # B, L, V
+    log_softprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)  # B, L, V
+
+    log_probs = log_softprobs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+
+    out =  {"log_probs" : log_probs}
+
+    if return_token_entropy:
+        out["token_entropy"] = -(log_softprobs.exp() * log_softprobs).sum(-1)
+    
+    return out
+
+def compute_rollout_rewards(
+    reward_fn: Callable[[str, str], dict[str, float]],
+    rollout_responses: list[str],
+    repeated_ground_truths: list[str],
+) -> tuple[torch.Tensor, dict[str, float]]:
+    assert len(rollout_responses) == len(repeated_ground_truths)
+
+    scores = [reward_fn(r, gt) for r, gt in zip(rollout_responses, repeated_ground_truths)]
+    rewards = torch.tensor([s["reward"] for s in scores], dtype=torch.float32)  # (N,)
+
+    with torch.no_grad():
+        metadata = {
+            f"{reward_name}_mean": sum(s[reward_name] for s in scores) / len(scores)
+            for reward_name in scores[0]          # 通常是 reward / format_reward / answer_reward
+        }
+    return rewards, metadata
+
+def compute_group_normalized_rewards(
+    raw_rewards: torch.Tensor,
+    group_size: int,
+    baseline: Literal["mean", "none"] = "mean",
+    advantage_eps: float = 1e-6,
+    advantage_normalizer: Literal["std", "none", "mean"] = "std",
+) -> tuple[torch.Tensor, dict[str, float]]:
+    # rollout_batch_size = n_prompts_per_rollout_batch * group_size
+    reward = raw_rewards.detach().float()
+
+    assert reward.numel() % group_size == 0, (
+        f"{reward.numel()} rewards not divisible by group_size={group_size}"
+    )
+    n_prompts_per_rollout_batch = reward.numel() // group_size
+    group_reward = reward.reshape(n_prompts_per_rollout_batch, group_size)
+    
+    corr = 1 if group_size > 1 else 0
+    group_reward_mean = group_reward.mean(dim = -1, keepdim = True)
+    group_reward_std = group_reward.std(dim = -1, keepdim = True, correction=corr)
+
+    if baseline == "mean":
+        group_reward = group_reward - group_reward_mean
+    else:
+        raise NotImplementedError
+    
+    if advantage_normalizer == "std":
+        group_reward = group_reward / (group_reward_std + advantage_eps)
+    else:
+        raise NotImplementedError
+
+    with torch.no_grad():
+        metadata = {
+                "reward/mean" : reward.mean().item(),
+                "reward/std" :  reward.std().item(),
+                "reward/min" : reward.min().item(),
+                "reward/max" : reward.max().item(),
+                # "group/mean" : group_reward_mean.mean().item(),
+                "group/std" : group_reward_std.mean().item(),
+                "group/std_zero_frac" : (group_reward_std < 1e-8).float().mean().item(),
+            }
+
+    return (group_reward.view(reward.numel()),
+            metadata)
+
+def compute_policy_gradient_loss(     
+    raw_rewards_or_advantages: torch.Tensor,     
+    policy_log_probs: torch.Tensor,     
+    importance_reweighting_method: Literal["none", "noclip", "grpo", "gspo"] = "none",     
+    old_log_probs: torch.Tensor | None = None,     
+    cliprange: float | None = None,     
+    response_mask: torch.Tensor | None = None, ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    raw_rewards_or_advantages = raw_rewards_or_advantages.reshape(-1, 1)
+
+    advantage = raw_rewards_or_advantages
+
+    if importance_reweighting_method == "none":
+        loss = - advantage * policy_log_probs
+        return (loss, {})
+
+    raise NotImplementedError
+
+    # ratio = policy_log_probs / old_log_probs
+    # clip_ratio = torch.min(torch.max(ratio, 1 - cliprange), 1 + cliprange)
+    # # kl_div = old_log_probs / policy_log_probs 
+    # touch.min(ratio * advantage, clip_ratio * advantage)
+
+def aggregate_loss_across_microbatch(
+    per_token_policy_gradient_loss: torch.Tensor,
+    mask: torch.Tensor,
+    loss_normalization: Literal["sequence", "constant"] = "sequence",
+    normalization_constant: int | None = None,
+) -> torch.Tensor:
+    pt = per_token_policy_gradient_loss
+    masked = torch.where(mask.bool(), pt, torch.zeros_like(pt))
+    # print("Masked Loss:", masked)
+    if loss_normalization == "sequence":
+        n = mask.to(pt.dtype).sum(dim=-1).clamp(min=1.0)     # ① 防 0/0
+        # print("Number of Tokens per Sequence:", n)
+        tmp = masked.sum(dim=-1) / n
+        # print("Loss per Sequence:", tmp)
+        # print("Mean Loss across Sequences:", tmp.mean())
+        return (masked.sum(dim=-1) / n).mean()
+
+    if loss_normalization == "constant":                      # ② 分支还是空的
+        if normalization_constant is None:
+            raise ValueError("normalization_constant is required when loss_normalization='constant'")
+        return (masked.sum(dim=-1) / normalization_constant).mean()
+
+    raise NotImplementedError(f"unknown loss_normalization: {loss_normalization}")   # ③
+
+def update_metadata_acc(key_prefix: str, metadata_acc: dict[str, float], metadata: dict[str, float], gradient_accumulation_steps: int, total_samples: int) -> None:
+    for k, v in metadata.items():
+        metadata_acc[f"{key_prefix}/{k}"] = v * gradient_accumulation_steps / total_samples + metadata_acc.get(f"{key_prefix}/{k}", 0.0)
+
+def grpo_train_step(     
+    model: PreTrainedModel,     
+    tokenizer: PreTrainedTokenizer,     
+    optimizer: torch.optim.Optimizer,     
+    gradient_accumulation_steps: int,     
+    max_grad_norm: float | None,     
+    reward_fn: Callable[[str, str], dict[str, float]],     
+    repeated_prompts: list[str],     
+    rollout_responses: list[str],     
+    repeated_ground_truths: list[str],     
+    group_size: int,     
+    # Reward normalization     
+    baseline: Literal["mean", "none"] = "mean",
+    advantage_eps: float = 1e-6,     
+    advantage_normalizer: Literal["std", "none", "mean"] = "std",    
+    # Importance reweighting and clipping     
+    importance_reweighting_method: Literal["none", "noclip", "grpo", "gspo"] = "none",     
+    old_log_probs: torch.Tensor | None = None,     
+    cliprange: float | None = None,     
+    # Loss normalization     
+    loss_normalization: Literal["sequence", "constant"] = "sequence",     
+    normalization_constant: int | None = None, ) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
+
+    # print(group_size, len(repeated_prompts), len(rollout_responses), len(repeated_ground_truths))
+
+    # rollout_batch_size = n_prompts_per_rollout_batch * group_size
+    metadata_acc = {}
+
+    raw_rewards, metadata = compute_rollout_rewards(reward_fn, rollout_responses, repeated_ground_truths)
+    update_metadata_acc("raw_reward", metadata_acc, metadata, 1, 1)
+    # print("Raw Rewards:", raw_rewards)
+
+    group_normalized_rewards, metadata = compute_group_normalized_rewards(raw_rewards, 
+                                                        group_size, 
+                                                        baseline=baseline, 
+                                                        advantage_eps=advantage_eps, 
+                                                        advantage_normalizer=advantage_normalizer)
+
+    update_metadata_acc("group_normalized_reward", metadata_acc, metadata, 1, 1)
+    # print("Group Normalized Rewards:", group_normalized_rewards)
+
+    # {"input_ids": input_ids, "labels": labels, "response_mask": response_mask}
+    data = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
+    input_ids, labels, response_mask = data["input_ids"], data["labels"], data["response_mask"]
+
+    microbatch_size = len(repeated_prompts) // gradient_accumulation_steps 
+
+    optimizer.zero_grad()
+    loss_acc = torch.tensor(0.0, device=model.device)
+    for i in range(0, len(repeated_prompts), microbatch_size):     
+        sl = slice(i, i + microbatch_size)
+        inputs_microbatch, rollout_microbatch, truth_microbatch = repeated_prompts[sl], rollout_responses[sl], repeated_ground_truths[sl]
+        input_ids_microbatch, labels_microbatch, response_mask_microbatch = input_ids[sl], labels[sl], response_mask[sl]
+
+        # {"log_probs" : log_probs, "token_entropy" : token_entropy}
+        data_microbatch = get_response_log_probs(model, input_ids_microbatch, labels_microbatch, return_token_entropy=True)
+        # print("Log Probs:", data_microbatch["log_probs"])
+
+        loss, metadata = compute_policy_gradient_loss(
+            group_normalized_rewards[sl], 
+            policy_log_probs=data_microbatch["log_probs"], 
+            importance_reweighting_method=importance_reweighting_method, 
+            old_log_probs=None if old_log_probs is None else old_log_probs[sl], 
+            cliprange=cliprange, 
+            response_mask=response_mask_microbatch
+        )
+        update_metadata_acc("policy_gradient_loss", metadata_acc, metadata, gradient_accumulation_steps, len(repeated_prompts))
+        # print("Policy Gradient Loss:", loss)
+
+        loss = aggregate_loss_across_microbatch(
+            loss, 
+            mask=response_mask_microbatch, 
+            loss_normalization=loss_normalization, 
+            normalization_constant=normalization_constant
+        )
+        # print("Aggregated Loss:", loss)
+
+        loss = loss / gradient_accumulation_steps
+        loss_acc += loss.detach() 
+        loss.backward()
+
+    if max_grad_norm is not None:
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        metadata_acc["grad_norm"] = grad_norm.item()
+    optimizer.step()
+    optimizer.zero_grad()
+
+    # print("Metadata Accumulated:", metadata_acc)
+    return (loss_acc, metadata_acc)
+
+def save_checkpoint_and_evaluate(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizer,
+    step: int,
+    server: VLLMServer,
+    val_prompts: list[str],
+    val_answers: list[str],
+    reward_fn: Callable[[str, str], dict[str, float]],
+    vllm_sampling_params: dict[str, float],
+):
+    logging.info(f"Saving model checkpoint at step {step}...")
+    model.save_pretrained(f"checkpoints/grpo_step_{step}")
+    # tokenizer.save_pretrained(f"checkpoints/grpo_step_{step}")
+    logging.info(f"Model checkpoint saved at step {step}.")
+
+    # Evaluate on validation set
+    logging.info(f"Evaluating on validation set at step {step}...")
+    with server.awake():                 # engine resident on the GPU
+        server.sync_policy_weights(model)
+        val_responses = server.generate_completions(val_prompts, vllm_sampling_params)
+    val_rewards, val_metadata = compute_rollout_rewards(reward_fn, val_responses, val_answers)
+    val_reward_mean = val_rewards.mean().item()
+    logging.info(f"Validation reward mean at step {step}: {val_reward_mean:.4f}")
+    swanlab.log({"validation_reward_mean": val_reward_mean, **val_metadata})
+
+if __name__ == "__main__":
+    seed = 42
+    n_train_examples = 6400
+    n_val_examples = 1024 
+    num_rollout_steps = 200 
+    learning_rate = 1e-5 
+    rollout_batch_size = train_batch_size = 256 
+    group_size = 8 
+    gradient_accumulation_steps = 32 
+    sampling_temperature = 1.0 
+    sampling_max_tokens = 512 
+    max_grad_norm = 1.0 
+
+    assert rollout_batch_size % group_size == 0
+    assert train_batch_size % gradient_accumulation_steps == 0
+    assert train_batch_size >= group_size
+
+    logging.basicConfig(
+        format="%(asctime)s - %(module)s - %(levelname)s - %(message)s",
+        level=logging.INFO,
+    )
+
+    model_id_or_dir = "allenai/OLMo-2-0425-1B"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    logging.info(f"Loading model and tokenizer for {model_id_or_dir} on device {device}...")
+    model, tokenizer = get_model_and_tokenizer(model_id_or_dir, device)
+
+    optimizer = torch.optim.AdamW(     
+        model.parameters(), 
+        lr=learning_rate, 
+        betas=(0.9, 0.95), 
+        weight_decay=0.0
+    )
+    optimizer_name = "AdamW"
+
+    train_data_path = "data/gsm8k/train.jsonl"
+    val_data_path = "data/gsm8k/test.jsonl"
+    prompt_template_type = "r1_zero" 
+    reward_fn = drgrpo_grader.r1_zero_reward_fn
+    #[("question_only", drgrpo_grader.question_only_reward_fn), 
+    # ("r1_zero", drgrpo_grader.r1_zero_reward_fn), 
+    # ("r1_zero_three_shot_gsm8k", drgrpo_grader.r1_zero_reward_fn)]
+
+    logging.info(f"Loading prompts and ground truths for template {prompt_template_type}...")
+    with open(f"cs336_alignment/prompts/{prompt_template_type}.prompt", "r") as f:
+        prompt_template = f.read()
+    train_questions, train_answers, train_prompts = [], [], []
+
+    with open(train_data_path, "r") as f:
+        for i, line in enumerate(f):
+            if i >= n_train_examples:
+                break
+            data = json.loads(line)
+            question = data["question"]
+            answer = data["answer"]
+            full_prompt = prompt_template.replace("{question}", question)
+            train_questions.append(question)
+            train_answers.append(answer)
+            train_prompts.append(full_prompt)
+    
+    val_questions, val_answers, val_prompts = [], [], []
+    with open(val_data_path, "r") as f:
+        for i, line in enumerate(f):
+            if i >= n_val_examples:
+                break
+            data = json.loads(line)
+            question = data["question"]
+            answer = data["answer"]
+            full_prompt = prompt_template.replace("{question}", question)
+            val_questions.append(question)
+            val_answers.append(answer)
+            val_prompts.append(full_prompt)
+
+    logging.info(f"Loaded {len(train_prompts)} training prompts and {len(val_prompts)} validation prompts.")
+
+    logging.info("Starting vLLM server for GRPO training...")
+    server = VLLMServer(model_id=model_id_or_dir, gpu_memory_utilization=0.35)
+    server.start()                                   # server first
+    server.init_weight_sync("cuda")
+    logging.info("vLLM server started successfully.")
+
+
+    swandb.init(project="cs336-alignment", name=f"grpo_{learning_rate}_{optimizer_name}", config={
+        "prompt_template_type": prompt_template_type,
+        "n_train_examples": n_train_examples, 
+        "n_val_examples": n_val_examples, 
+        "num_rollout_steps": num_rollout_steps, 
+        "learning_rate": learning_rate, 
+        "rollout_batch_size": rollout_batch_size, 
+        "train_batch_size": train_batch_size, 
+        "group_size": group_size, 
+        "gradient_accumulation_steps": gradient_accumulation_steps, 
+        "sampling_temperature": sampling_temperature, 
+        "sampling_max_tokens": sampling_max_tokens, 
+        "max_grad_norm": max_grad_norm,
+        "seed": seed,
+        # "optimizer": optimizer_name,
+    })
+
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n_train_examples)          # 6400
+
+    vllm_sampling_params = {
+        "temperature": sampling_temperature,
+        "max_tokens": sampling_max_tokens,
+        "n": 1,
+        "seed": seed
+    }
+
+    for step in range(num_rollout_steps):
+        logging.info(f"Starting rollout step {step + 1}/{num_rollout_steps}...")
+
+        if (step + 1) % 10 == 0:
+            save_checkpoint_and_evaluate(
+                model=model,
+                tokenizer=tokenizer,
+                step=step + 1,
+                server=server,
+                val_prompts=val_prompts,
+                val_answers=val_answers,
+                reward_fn=reward_fn,
+                vllm_sampling_params=vllm_sampling_params
+            )
+
+        # Sample prompts and ground truths for the current step
+        sampled_prompts = [train_prompts[idx] for idx in perm[step * rollout_batch_size : (step + 1) * rollout_batch_size]]
+        sampled_ground_truths = [train_answers[idx] for idx in perm[step * rollout_batch_size : (step + 1) * rollout_batch_size]]
+
+        with server.awake():                 # engine resident on the GPU
+            if step:
+                server.sync_policy_weights(policy)
+            rollout_responses = server.generate_completions(prompts, vllm_sampling_params)
+        logging.info(f"Generated {len(rollout_responses)} rollout responses for step {step + 1}/{num_rollout_steps}.")
+
+        # Perform a GRPO training step
+        loss, metadata = grpo_train_step(
+            model=model,
+            tokenizer=tokenizer,
+            optimizer=optimizer,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            max_grad_norm=max_grad_norm,
+            reward_fn=reward_fn,
+            repeated_prompts=sampled_prompts,
+            rollout_responses=rollout_responses,
+            repeated_ground_truths=sampled_ground_truths,
+            group_size=group_size,
+            baseline="mean",
+            advantage_eps=1e-6,
+            advantage_normalizer="std",
+            importance_reweighting_method="grpo",
+            old_log_probs=None,
+            cliprange=None,
+            loss_normalization="sequence",
+            normalization_constant=None
+        )
+        logging.info(f"Completed GRPO training step {step + 1}/{num_rollout_steps}. Loss: {loss.item():.4f}")
+
+        # Log metrics to Weights & Biases
+        swandb.log({"loss": loss.item(), **metadata})
+
+    swanlab.finish()
+    logging.info("GRPO training completed successfully.")
+
+    save_checkpoint_and_evaluate(
+        model=model,
+        tokenizer=tokenizer,
+        step=num_rollout_steps,
+        server=server,
+        val_prompts=val_prompts,
+        val_answers=val_answers,
+        reward_fn=reward_fn,
+        vllm_sampling_params=vllm_sampling_params
+    )
