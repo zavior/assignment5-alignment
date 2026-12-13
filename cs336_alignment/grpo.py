@@ -1,4 +1,4 @@
-import torch
+import torch, time
 from cs336_alignment.checkpoint import get_model_and_tokenizer
 from cs336_alignment import drgrpo_grader
 from transformers import PreTrainedTokenizer, PreTrainedModel
@@ -8,6 +8,8 @@ import swanlab, logging, json, gc
 from vllm_utils_single_gpu import VLLMServer
 import numpy as np
 from bitsandbytes.optim import AdamW8bit
+from pathlib import Path
+import torch.nn.functional as F
 
 logging.basicConfig(
         format="%(asctime)s - %(module)s - %(levelname)s - %(message)s",
@@ -42,9 +44,14 @@ def get_response_log_probs(
     return_token_entropy: bool = False, ) -> dict[str, torch.Tensor]:
 
     logits = model(input_ids).logits  # B, L, V
-    log_softprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)  # B, L, V
 
-    log_probs = log_softprobs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    # log_softprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)  # B, L, V
+    # log_probs = log_softprobs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    log_probs = -F.cross_entropy(
+                    logits.view(-1, logits.size(-1)),      # 不要 .float()
+                    labels.reshape(-1),
+                    reduction="none",
+                ).view(labels.shape)
 
     out =  {"log_probs" : log_probs}
 
@@ -63,11 +70,22 @@ def compute_rollout_rewards(
     scores = [reward_fn(r, gt) for r, gt in zip(rollout_responses, repeated_ground_truths)]
     rewards = torch.tensor([s["reward"] for s in scores], dtype=torch.float32)  # (N,)
 
+    #calculate mean length of responses distinguish by reward
+    response_lengths = [len(r) for r in rollout_responses]
+    reward_to_length = {}
+    for i, s in enumerate(scores):
+        reward = s["reward"]
+        reward_to_length.setdefault(reward, []).append(response_lengths[i])
+
     with torch.no_grad():
         metadata = {
             f"{reward_name}_mean": sum(s[reward_name] for s in scores) / len(scores)
             for reward_name in scores[0]          # 通常是 reward / format_reward / answer_reward
         }
+        # Add mean lengths for each reward category
+        for reward, lengths in reward_to_length.items():
+            metadata[f"reward{reward}_length_mean"] = sum(lengths) / len(lengths)
+
     return rewards, metadata
 
 def compute_group_normalized_rewards(
@@ -187,6 +205,8 @@ def grpo_train_step(
     loss_normalization: Literal["sequence", "constant"] = "sequence",     
     normalization_constant: int | None = None, ) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
 
+    step_start_ts = time.time()
+
     # print(group_size, len(repeated_prompts), len(rollout_responses), len(repeated_ground_truths))
 
     # rollout_batch_size = n_prompts_per_rollout_batch * group_size
@@ -213,11 +233,19 @@ def grpo_train_step(
     labels = labels.to(model.device)
     response_mask = response_mask.to(model.device)
 
+    assert len(repeated_prompts) % gradient_accumulation_steps == 0, "The number of prompts must be divisible by the gradient accumulation steps."
     microbatch_size = len(repeated_prompts) // gradient_accumulation_steps 
 
     optimizer.zero_grad()
     loss_acc = torch.tensor(0.0, device=model.device)
-    for i in range(0, len(repeated_prompts), microbatch_size):     
+
+    swanlab.log({"perf/step_prep_time": time.time() - step_start_ts})
+
+    step_train_start_ts = time.time()
+
+    for i in range(0, len(repeated_prompts), microbatch_size):
+        microbatch_start_ts = time.time()
+
         sl = slice(i, i + microbatch_size)
         inputs_microbatch, rollout_microbatch, truth_microbatch = repeated_prompts[sl], rollout_responses[sl], repeated_ground_truths[sl]
         input_ids_microbatch, labels_microbatch, response_mask_microbatch = input_ids[sl], labels[sl], response_mask[sl]
@@ -257,6 +285,8 @@ def grpo_train_step(
         loss_acc += loss.detach() 
         loss.backward()
 
+        swanlab.log({"perf/microbatch_time": time.time() - microbatch_start_ts})
+
     if max_grad_norm is not None:
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
         metadata_acc["grad_norm"] = grad_norm.item()
@@ -264,53 +294,73 @@ def grpo_train_step(
     optimizer.zero_grad()
 
     logging.debug(f"Metadata Accumulated: {metadata_acc}")
+
+    swanlab.log({"perf/step_time": time.time() - step_start_ts})
+    swanlab.log({"perf/step_train_time": time.time() - step_train_start_ts})
+
     return (loss_acc, metadata_acc)
+
+def save_resumable(model, optimizer, step, path="checkpoints/latest"):
+    """滚动覆盖的续跑点，只保留一份。"""
+    p = Path(path)
+    p.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(p / "model")
+    torch.save({"step": step, "optimizer": optimizer.state_dict()},
+               p / "trainer_state.pt")
+
+def load_resumable(optimizer, path="checkpoints/latest"):
+    """返回已完成的 step 数；模型权重用 from_pretrained(path/'model') 加载。"""
+    # weights_only 在 torch 2.6+ 默认 True，优化器 state_dict 里有非张量对象，
+    # 报错就把这个参数显式设为 False。
+    state = torch.load(Path(path) / "trainer_state.pt", map_location="cpu")
+    optimizer.load_state_dict(state["optimizer"])
+    return state["step"]
 
 def save_checkpoint_and_evaluate(
     model: PreTrainedModel,
-    tokenizer: PreTrainedTokenizer,
+    optimizer: torch.optim.Optimizer, 
+    seed: int, 
     step: int,
     server: VLLMServer,
     val_prompts: list[str],
     val_answers: list[str],
-    reward_fn: Callable[[str, str], dict[str, float]],
-    vllm_sampling_params: dict[str, float],
+    reward_fn: Callable[[str, str], dict[str, float]]
 ):
     logging.info(f"Saving model checkpoint at step {step}...")
-    model.save_pretrained(f"checkpoints/grpo_step_{step}")
-    # tokenizer.save_pretrained(f"checkpoints/grpo_step_{step}")
+    save_resumable(model, optimizer, step, path=f"checkpoints/grpo_step_{step}")
     logging.info(f"Model checkpoint saved at step {step}.")
 
     # Evaluate on validation set
     logging.info(f"Evaluating on validation set at step {step}...")
     gc.collect(); torch.cuda.empty_cache()
     with server.staged_rollout() as stage:
-        # if step:
-            # server.sync_policy_weights(model)
+        if step:
+            server.sync_policy_weights(model)
         stage.open_kv_cache()
 
-        vllm_sampling_params = {
-            "temperature": sampling_temperature,
+        val_vllm_sampling_params = {
+            "temperature": 0.0,
             "max_tokens": sampling_max_tokens,
             "n": 1, 
             "seed": seed
         }
 
-        val_responses = server.generate_completions(val_prompts, vllm_sampling_params)
+        val_responses = server.generate_completions(val_prompts, val_vllm_sampling_params)
         val_responses = [resp.text for resp in val_responses]
         assert len(val_responses) == len(val_answers), f"Expected {len(val_answers)} validation responses, but got {len(val_responses)}"
     logging.info(f"Generated {len(val_responses)} validation responses at step {step}.")
     val_rewards, val_metadata = compute_rollout_rewards(reward_fn, val_responses, val_answers)
     val_reward_mean = val_rewards.mean().item()
+    val_metadata_rename = {f"validation/{k}": v for k, v in val_metadata.items()}
     logging.info(f"Validation reward mean at step {step}: {val_reward_mean:.4f}")
-    swanlab.log({"validation_reward_mean": val_reward_mean, **val_metadata})
+    swanlab.log({"validation_reward_mean": val_reward_mean, **val_metadata_rename}, step=step)
 
 if __name__ == "__main__":
     seed = 42
     n_train_examples = 6400
     n_val_examples = 1024 
     num_rollout_steps = 200 
-    learning_rate = 1e-5 
+    learning_rate = 1e-6
     rollout_batch_size = train_batch_size = 256
     group_size = 8
     gradient_accumulation_steps = 256
@@ -393,30 +443,35 @@ if __name__ == "__main__":
     logging.info("vLLM server started successfully.")
 
 
-    swanlab.init(project="cs336-alignment", name=f"grpo_rbs={rollout_batch_size}_lr={learning_rate}_seed={seed}_ptt={prompt_template_type}_gs={group_size}", config={
-        "prompt_template_type": prompt_template_type,
-        "n_train_examples": n_train_examples, 
-        "n_val_examples": n_val_examples, 
-        "num_rollout_steps": num_rollout_steps, 
-        "learning_rate": learning_rate, 
-        "rollout_batch_size": rollout_batch_size, 
-        "train_batch_size": train_batch_size, 
-        "group_size": group_size, 
-        "gradient_accumulation_steps": gradient_accumulation_steps, 
-        "sampling_temperature": sampling_temperature, 
-        "sampling_max_tokens": sampling_max_tokens, 
-        "max_grad_norm": max_grad_norm,
-        "seed": seed,
-        # "optimizer": optimizer_name,
-    })
+    swanlab.init(project="cs336-alignment", 
+                name=f"grpo_{prompt_template_type}_{rollout_batch_size}_{train_batch_size}_{group_size}_{gradient_accumulation_steps}_{learning_rate}_seed={seed}", 
+                config={
+                    "prompt_template_type": prompt_template_type,
+                    "n_train_examples": n_train_examples, 
+                    "n_val_examples": n_val_examples, 
+                    "num_rollout_steps": num_rollout_steps, 
+                    "learning_rate": learning_rate, 
+                    "rollout_batch_size": rollout_batch_size, 
+                    "train_batch_size": train_batch_size, 
+                    "group_size": group_size, 
+                    "gradient_accumulation_steps": gradient_accumulation_steps, 
+                    "sampling_temperature": sampling_temperature, 
+                    "sampling_max_tokens": sampling_max_tokens, 
+                    "max_grad_norm": max_grad_norm,
+                    "seed": seed,
+                    # "optimizer": optimizer_name,
+                }
+    )
 
     rng = np.random.default_rng(seed)
+    torch.manual_seed(seed)
     perm = rng.permutation(n_train_examples)          # 6400
 
     n_prompts_per_rollout_batch = rollout_batch_size // group_size  
     logging.info(f"Rollout batch size: {rollout_batch_size}, Group size: {group_size}, Prompts per rollout batch: {n_prompts_per_rollout_batch}")
 
     for step in range(num_rollout_steps):
+        now_ts = time.time()
         logging.info(f"Starting rollout step {step + 1}/{num_rollout_steps}...")
 
         # Sample prompts and ground truths for the current step
@@ -440,7 +495,9 @@ if __name__ == "__main__":
             rollout_responses = server.generate_completions(sampled_prompts, vllm_sampling_params)
             rollout_responses = [resp.text for resp in rollout_responses]
             assert len(rollout_responses) == len(sampled_prompts) * group_size, f"Expected {len(sampled_prompts) * group_size} rollout responses, but got {len(rollout_responses)}"
-        logging.info(f"Generated {len(rollout_responses)} rollout responses for step {step + 1}/{num_rollout_steps}.")
+        logging.info(f"Generated {len(rollout_responses)} rollout responses for step {step + 1}/{num_rollout_steps}. Took {time.time() - now_ts:.2f} seconds.")
+
+        swanlab.log({"perf/rollout_time": time.time() - now_ts}, step=step + 1)
 
         repeated_prompts = [p for p in sampled_prompts for _ in range(group_size)]
         repeated_ground_truths = [gt for gt in sampled_ground_truths for _ in range(group_size)]
@@ -469,30 +526,31 @@ if __name__ == "__main__":
         logging.info(f"Completed GRPO training step {step + 1}/{num_rollout_steps}. Loss: {loss.item():.4f}")
 
         # Log metrics to Weights & Biases
-        swanlab.log({"loss": loss.item(), **metadata})
+        swanlab.log({"loss": loss.item(), **metadata}, step=step + 1)
 
         if (step + 1) % 10 == 0:
             save_checkpoint_and_evaluate(
                 model=model,
-                tokenizer=tokenizer,
+                optimizer=optimizer,
+                seed=seed,
                 step=step + 1,
                 server=server,
                 val_prompts=val_prompts,
                 val_answers=val_answers,
-                reward_fn=reward_fn,
-                vllm_sampling_params=vllm_sampling_params
+                reward_fn=reward_fn
             )
 
-    swanlab.finish()
     logging.info("GRPO training completed successfully.")
 
     save_checkpoint_and_evaluate(
         model=model,
-        tokenizer=tokenizer,
+        optimizer=optimizer,
+        seed=seed,
         step=num_rollout_steps,
         server=server,
         val_prompts=val_prompts,
         val_answers=val_answers,
-        reward_fn=reward_fn,
-        vllm_sampling_params=vllm_sampling_params
+        reward_fn=reward_fn
     )
+
+    swanlab.finish()
