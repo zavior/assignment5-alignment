@@ -109,27 +109,31 @@ def compute_group_normalized_rewards(
     group_reward_std = group_reward.std(dim = -1, keepdim = True, correction=corr)
 
     if baseline == "mean":
-        group_reward = group_reward - group_reward_mean
+        out = group_reward - group_reward_mean
     else:
         raise NotImplementedError
     
     if advantage_normalizer == "std":
-        group_reward = group_reward / (group_reward_std + advantage_eps)
+        out = out / (group_reward_std + advantage_eps)
     else:
         raise NotImplementedError
 
     with torch.no_grad():
         metadata = {
                 "reward/mean" : reward.mean().item(),
-                "reward/std" :  reward.std().item(),
-                "reward/min" : reward.min().item(),
-                "reward/max" : reward.max().item(),
-                # "group/mean" : group_reward_mean.mean().item(),
+                # "reward/std" :  reward.std(),
+                # "reward/min" : reward.min(),
+                # "reward/max" : reward.max(),
+                # "group/mean" : group_reward_mean.mean(),
                 "group/std" : group_reward_std.mean().item(),
                 "group/std_zero_frac" : (group_reward_std < 1e-8).float().mean().item(),
+                "group/all_zero_frac" : (group_reward == 0).all(dim=-1).float().mean().item(),
+                "group/all_one_frac" : (group_reward == 1).all(dim=-1).float().mean().item(),
+                "group/any_zero_frac" : (group_reward == 0).any(dim=-1).float().mean().item(),
+                "group/any_one_frac" : (group_reward == 1).any(dim=-1).float().mean().item()
             }
 
-    return (group_reward.view(reward.numel()),
+    return (out.view(reward.numel()),
             metadata)
 
 def compute_policy_gradient_loss(     
@@ -238,7 +242,10 @@ def grpo_train_step(
 
     optimizer.zero_grad()
     loss_acc = torch.tensor(0.0, device=model.device)
-
+    
+    nll_sum  = torch.tensor(0.0, device=model.device)
+    tok_sum  = torch.tensor(0,   device=model.device)
+    
     swanlab.log({"perf/step_prep_time": time.time() - step_start_ts})
 
     step_train_start_ts = time.time()
@@ -261,6 +268,11 @@ def grpo_train_step(
         old_log_probs_microbatch = None if old_log_probs is None else old_log_probs[sl].to(model.device)
         group_normalized_rewards_microbatch = group_normalized_rewards[sl].to(model.device)
         policy_log_probs_microbatch = data_microbatch["log_probs"].to(model.device)
+
+        with torch.no_grad():
+            m = response_mask_microbatch.bool()
+            nll_sum += -(policy_log_probs_microbatch[m]).sum()
+            tok_sum += m.sum()
 
         loss, metadata = compute_policy_gradient_loss(
             group_normalized_rewards_microbatch, 
@@ -293,6 +305,7 @@ def grpo_train_step(
     optimizer.step()
     optimizer.zero_grad()
 
+    metadata_acc["entropy/token_mean"] = (nll_sum / tok_sum).item()
     logging.debug(f"Metadata Accumulated: {metadata_acc}")
 
     swanlab.log({"perf/step_time": time.time() - step_start_ts})
@@ -342,7 +355,9 @@ def save_checkpoint_and_evaluate(
             "temperature": 0.0,
             "max_tokens": sampling_max_tokens,
             "n": 1, 
-            "seed": seed
+            "seed": seed,
+            "stop": ["</answer>"],
+            "include_stop_str_in_output": True, 
         }
 
         val_responses = server.generate_completions(val_prompts, val_vllm_sampling_params)
@@ -360,10 +375,10 @@ if __name__ == "__main__":
     n_train_examples = 6400
     n_val_examples = 1024 
     num_rollout_steps = 200 
-    learning_rate = 1e-6
+    learning_rate = 3e-5
     rollout_batch_size = train_batch_size = 256
     group_size = 8
-    gradient_accumulation_steps = 256
+    gradient_accumulation_steps = 64
     sampling_temperature = 1.0 
     sampling_max_tokens = 512 
     max_grad_norm = 1.0 
@@ -490,6 +505,8 @@ if __name__ == "__main__":
                 "max_tokens": sampling_max_tokens,
                 "n": group_size, 
                 "seed": seed + step,  # Ensure different seeds for each rollout step
+                "stop": ["</answer>"],
+                "include_stop_str_in_output": True, 
             }
 
             rollout_responses = server.generate_completions(sampled_prompts, vllm_sampling_params)
