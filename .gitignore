@@ -173,3 +173,6 @@ cython_debug/
 
 # Claude 做改动前的本地备份，不进版本库
 .bak/
+
+# push.sh 的同步指纹，纯本地状态，不进版本库
+.push-stamp
