@@ -20,12 +20,12 @@ set -uo pipefail
 # swanlab 的 name 或 config 能区分它们，不然一夜跑完回来对不上号。
 # ============================================================================
 RUNS=(
-  # "seqs16     | --vllm_max_num_seqs 16"
-  # "seqs32     | --vllm_max_num_seqs 32"
+   "seqs16     | --vllm_max_num_seqs 16"
+   "seqs32     | --vllm_max_num_seqs 32"
   # "eager-off  | --vllm_enforce_eager False"
-  "lr3e-5     | --learning_rate 3e-5"
-  "lr3e-6     | --learning_rate 3e-6"
-  "3_shot     | --prompt_template_type r1_zero_three_shot_gsm8k"
+  #"lr3e-5     | --learning_rate 3e-5"
+  #"lr3e-6     | --learning_rate 3e-6"
+  #"3_shot     | --prompt_template_type r1_zero_three_shot_gsm8k"
 )
 
 # ============================================================================
@@ -71,12 +71,33 @@ fi
 export HF_HUB_DISABLE_PROGRESS_BARS=1
 export TQDM_DISABLE=1
 
+# vLLM 服务器是 subprocess.Popen(["vllm", ...]) 起的，所以 .venv/bin 必须在
+# PATH 上。直接用 .venv/bin/python 调用不会把它加进去（uv run 会，所以手动
+# 跑时碰不到这个问题），否则会在 server.start() 处抛 FileNotFoundError: 'vllm'
+# —— 而且要等模型加载完才暴露。
+PY_BIN_DIR="$(cd "$(dirname "$PYTHON")" 2>/dev/null && pwd)" || PY_BIN_DIR=""
+[ -n "$PY_BIN_DIR" ] && export PATH="$PY_BIN_DIR:$PATH"
+if ! command -v vllm >/dev/null 2>&1; then
+  echo "PATH 上找不到 vllm —— grpo.py 会在 server.start() 处失败。"
+  echo "  PYTHON=$PYTHON"
+  echo "  推出的 bin 目录=${PY_BIN_DIR:-(解析失败)}"
+  echo "  当前目录=$(pwd)"
+  exit 1
+fi
+
 STAMP=$(date +%Y%m%d-%H%M%S)
 LOGDIR="outputs/sweep-$STAMP"    # outputs 在 AutoDL 上软链到数据盘：关机后还在，释放就没了
 [ "$DRY" = 0 ] && mkdir -p "$LOGDIR"
 
-VER=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
-[ -n "$(git status --porcelain 2>/dev/null)" ] && VER="${VER}-dirty"
+# 版本号：4080S 上有 .git 用 git；AutoDL 上 push.sh 排除了 .git，但它会把
+# 版本写进 VERSION 文件，所以那边回退读文件。两边都拿不到才是 unknown。
+VER="$(git rev-parse --short HEAD 2>/dev/null || true)"
+if [ -n "$VER" ]; then
+  [ -n "$(git status --porcelain 2>/dev/null)" ] && VER="${VER}-dirty"
+else
+  VER="$(cat VERSION 2>/dev/null || true)"
+fi
+[ -z "$VER" ] && VER=unknown
 
 echo "===== sweep $STAMP ====="
 echo "代码版本：$VER"
