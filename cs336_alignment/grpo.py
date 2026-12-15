@@ -1,4 +1,4 @@
-import torch, time
+import torch, time, argparse, os
 from cs336_alignment.checkpoint import get_model_and_tokenizer
 from cs336_alignment import drgrpo_grader
 from transformers import PreTrainedTokenizer, PreTrainedModel
@@ -437,9 +437,11 @@ if __name__ == "__main__":
     train_data_path = "data/gsm8k/train.jsonl"
     val_data_path = "data/gsm8k/test.jsonl"
     
-    reward_fn =     {"question_only": drgrpo_grader.question_only_reward_fn, 
-    "r1_zero": drgrpo_grader.r1_zero_reward_fn, 
-    "r1_zero_three_shot_gsm8k": drgrpo_grader.r1_zero_reward_fn}[prompt_template_type]
+    reward_fn =     {
+                    "question_only": drgrpo_grader.question_only_reward_fn, 
+                    "r1_zero": drgrpo_grader.r1_zero_reward_fn, 
+                    "r1_zero_three_shot_gsm8k": drgrpo_grader.r1_zero_reward_fn
+                    }[prompt_template_type]
 
     logging.info(f"Loading prompts and ground truths for template {prompt_template_type}...")
     with open(f"cs336_alignment/prompts/{prompt_template_type}.prompt", "r") as f:
@@ -472,12 +474,14 @@ if __name__ == "__main__":
             val_prompts.append(full_prompt)
 
     logging.info(f"Loaded {len(train_prompts)} training prompts and {len(val_prompts)} validation prompts.")
+    
+    weight_transfer_backend = os.getenv("WEIGHT_TRANSFER_BACKEND", "disk")
 
     logging.info("Starting vLLM server for GRPO training...")
     server = VLLMServer(
         model_id=model_id_or_dir,
         gpu_memory_utilization=0.5,              # 用上 AdamW8bit 省下的余量
-        weight_transfer_backend="disk",          # 默认值，写出来明确一点
+        weight_transfer_backend=weight_transfer_backend,          # 默认值，写出来明确一点
         live_model_dir="/dev/shm/policy_live",   # 见下面
         max_model_len=vllm_max_model_len,
         enforce_eager=vllm_enforce_eager,
@@ -510,7 +514,8 @@ if __name__ == "__main__":
                     "vllm_max_model_len": vllm_max_model_len,
                     "vllm_enforce_eager": vllm_enforce_eager,
                     "vllm_max_num_seqs": vllm_max_num_seqs,
-                }
+                    "weight_transfer_backend" : weight_transfer_backend
+                    }
     )
 
     rng = np.random.default_rng(seed)
