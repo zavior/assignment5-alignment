@@ -340,7 +340,7 @@ def save_checkpoint_and_evaluate(
     reward_fn: Callable[[str, str], dict[str, float]]
 ):
     logging.info(f"Saving model checkpoint at step {step}...")
-    save_resumable(model, optimizer, step, path=f"checkpoints/grpo_step_{step}")
+    # save_resumable(model, optimizer, step, path=f"checkpoints/grpo_step_{step}")
     logging.info(f"Model checkpoint saved at step {step}.")
 
     # Evaluate on validation set
@@ -371,48 +371,75 @@ def save_checkpoint_and_evaluate(
     swanlab.log({"validation_reward_mean": val_reward_mean, **val_metadata_rename}, step=step)
 
 if __name__ == "__main__":
-    seed = 42
-    n_train_examples = 6400
-    n_val_examples = 1024 
-    num_rollout_steps = 200 
-    learning_rate = 3e-5
-    rollout_batch_size = train_batch_size = 256
-    group_size = 8
-    gradient_accumulation_steps = 64
-    sampling_temperature = 1.0 
-    sampling_max_tokens = 512 
-    max_grad_norm = 1.0 
+    #Use ArgParse to parse command-line arguments for configuration
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument("--n_train_examples", type=int, default=6400, help="Number of training examples")
+    parser.add_argument("--n_val_examples", type=int, default=1024, help="Number of validation examples")
+    parser.add_argument("--num_rollout_steps", type=int, default=200, help="Number of rollout steps")
+    parser.add_argument("--learning_rate", type=float, default=1e-5, help="Learning rate")
+    parser.add_argument("--rollout_batch_size", type=int, default=256, help="Rollout batch size")
+    parser.add_argument("--train_batch_size", type=int, default=256, help="Training batch size")
+    parser.add_argument("--group_size", type=int, default=8, help="Group size")
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=64, help="Gradient accumulation steps")
+    parser.add_argument("--sampling_temperature", type=float, default=1.0, help="Sampling temperature")
+    parser.add_argument("--sampling_max_tokens", type=int, default=1024, help="Sampling max tokens")
+    parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm")
+    parser.add_argument("--model_id_or_dir", type=str, default="allenai/OLMo-2-0425-1B", help="Model ID or directory")
+    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", help="Device to use")
+    parser.add_argument("--prompt_template_type", type=str, default="r1_zero", choices=["r1_zero", "r1_zero_three_shot_gsm8k"], help="Prompt template type")
+    parser.add_argument("--vllm_max_model_len", type=int, default=2048, help="vLLM max model length")
+    parser.add_argument("--vllm_enforce_eager", type=str, default="True", choices=["True", "False"], help="vLLM enforce eager")
+    parser.add_argument("--vllm_max_num_seqs", type=int, default=16, help="vLLM max num seqs")
+    parser.add_argument("--optimizer_name", type=str, choices=["AdamW8bit", "AdamW",], default="AdamW8bit", help="Optimizer name")
+
+    args = parser.parse_args()
+    seed = args.seed
+    n_train_examples = args.n_train_examples
+    n_val_examples = args.n_val_examples
+    num_rollout_steps = args.num_rollout_steps
+    learning_rate = args.learning_rate
+    rollout_batch_size = args.rollout_batch_size
+    train_batch_size = args.train_batch_size
+    group_size = args.group_size
+    gradient_accumulation_steps = args.gradient_accumulation_steps
+    sampling_temperature = args.sampling_temperature
+    sampling_max_tokens = args.sampling_max_tokens
+    max_grad_norm = args.max_grad_norm
+    prompt_template_type = args.prompt_template_type
+    model_id_or_dir = args.model_id_or_dir
+    vllm_max_model_len = args.vllm_max_model_len
+    vllm_enforce_eager = True if args.vllm_enforce_eager.lower() == "true" else False
+    vllm_max_num_seqs = args.vllm_max_num_seqs
+    device = args.device
+    optimizer_name = args.optimizer_name
 
     assert rollout_batch_size % group_size == 0
     assert train_batch_size % gradient_accumulation_steps == 0
     assert train_batch_size >= group_size
 
-    model_id_or_dir = "allenai/OLMo-2-0425-1B"
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-
     logging.info(f"Loading model and tokenizer for {model_id_or_dir} on device {device}...")
     model, tokenizer = get_model_and_tokenizer(model_id_or_dir, device)
 
-    # optimizer = torch.optim.AdamW(     
-    #     model.parameters(), 
-    #     lr=learning_rate, 
-    #     betas=(0.9, 0.95), 
-    #     weight_decay=0.0
-    # )
-    # optimizer_name = "AdamW"
+    if optimizer_name == "AdamW":
+        optimizer = torch.optim.AdamW(     
+            model.parameters(), 
+            lr=learning_rate, 
+            betas=(0.9, 0.95), 
+            weight_decay=0.0
+        )
 
-    optimizer = AdamW8bit(
-                model.parameters(), lr=learning_rate, betas=(0.9, 0.95), weight_decay=0.0
-                )
-    optimizer_name = "AdamW8bit"
+    if optimizer_name == "AdamW8bit":
+        optimizer = AdamW8bit(
+                    model.parameters(), lr=learning_rate, betas=(0.9, 0.95), weight_decay=0.0
+                    )
 
     train_data_path = "data/gsm8k/train.jsonl"
     val_data_path = "data/gsm8k/test.jsonl"
-    prompt_template_type = "r1_zero" 
-    reward_fn = drgrpo_grader.r1_zero_reward_fn
-    #[("question_only", drgrpo_grader.question_only_reward_fn), 
-    # ("r1_zero", drgrpo_grader.r1_zero_reward_fn), 
-    # ("r1_zero_three_shot_gsm8k", drgrpo_grader.r1_zero_reward_fn)]
+    
+    reward_fn =     {"question_only": drgrpo_grader.question_only_reward_fn, 
+    "r1_zero": drgrpo_grader.r1_zero_reward_fn, 
+    "r1_zero_three_shot_gsm8k": drgrpo_grader.r1_zero_reward_fn}[prompt_template_type]
 
     logging.info(f"Loading prompts and ground truths for template {prompt_template_type}...")
     with open(f"cs336_alignment/prompts/{prompt_template_type}.prompt", "r") as f:
@@ -452,6 +479,9 @@ if __name__ == "__main__":
         gpu_memory_utilization=0.5,              # 用上 AdamW8bit 省下的余量
         weight_transfer_backend="disk",          # 默认值，写出来明确一点
         live_model_dir="/dev/shm/policy_live",   # 见下面
+        max_model_len=vllm_max_model_len,
+        enforce_eager=vllm_enforce_eager,
+        max_num_seqs=vllm_max_num_seqs,
     )
     server.start()
     server.init_weight_sync("cuda:0")
@@ -459,8 +489,9 @@ if __name__ == "__main__":
 
 
     swanlab.init(project="cs336-alignment", 
-                name=f"grpo_{prompt_template_type}_{rollout_batch_size}_{train_batch_size}_{group_size}_{gradient_accumulation_steps}_{learning_rate}_seed={seed}", 
+                name=f"grpo_{prompt_template_type}_{rollout_batch_size}_{train_batch_size}_{group_size}_{gradient_accumulation_steps}_{learning_rate}_{vllm_max_model_len}_{vllm_max_num_seqs}_{seed}", 
                 config={
+                    "optimizer": optimizer_name,
                     "prompt_template_type": prompt_template_type,
                     "n_train_examples": n_train_examples, 
                     "n_val_examples": n_val_examples, 
@@ -474,7 +505,11 @@ if __name__ == "__main__":
                     "sampling_max_tokens": sampling_max_tokens, 
                     "max_grad_norm": max_grad_norm,
                     "seed": seed,
-                    # "optimizer": optimizer_name,
+                    "device": device,
+                    "model_id_or_dir": model_id_or_dir,
+                    "vllm_max_model_len": vllm_max_model_len,
+                    "vllm_enforce_eager": vllm_enforce_eager,
+                    "vllm_max_num_seqs": vllm_max_num_seqs,
                 }
     )
 
