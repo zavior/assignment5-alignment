@@ -21,8 +21,13 @@ dependencies = [
 gpu = [
     "alpaca-eval>=0.6.6",
     # No official flash-attn 2.8.3 wheel exists for Torch 2.10; use the
-    # community cp312/cu12/Torch 2.10 wheel to avoid source builds on Modal.
-    "flash-attn @ https://github.com/lesj0610/flash-attention/releases/download/v2.8.3-cu12-torch2.10-cp312/flash_attn-2.8.3%2Bcu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    # community cp312/cu12/Torch 2.10 wheel. 但 AutoDL 下不了 GitHub release
+    # （302 之后 0 字节），所以统一改成仓库内的本地 wheel，见 tool.uv.sources。
+    # 获取方式：在能访问 GitHub 的机器上下载下面这个 URL，放进 wheels/
+    # （wheels/ 已被 .gitignore 第 32 行忽略，不进 git、也不被 push.sh 推送）
+    # https://github.com/lesj0610/flash-attention/releases/download/v2.8.3-cu12-torch2.10-cp312/flash_attn-2.8.3%2Bcu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
+    # sha256 = d4a497a7bd837bf47f7a8f6a7aa6887695f2ea819fa597f307552552018ee9d7
+    "flash-attn ; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "torch",
     "vllm==0.19.1 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "wandb>=0.26.0",
@@ -41,10 +46,19 @@ environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
+# 显式索引优先级高于隐式默认源 PyPI，清华没有的包会自动回落到 PyPI
+[[tool.uv.index]]
+name = "tuna"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+
 [tool.uv.sources]
 # 官方源 download-r2.pytorch.org 在国内约 0.5MB/s，改用上海交大镜像（实测单连接 1.25MB/s）
 torch = [
     { url = "https://mirror.sjtu.edu.cn/pytorch-wheels/cu129/torch-2.10.0%2Bcu129-cp312-cp312-manylinux_2_28_x86_64.whl", extra = "gpu", marker = "sys_platform == 'linux'" },
+]
+# 本地 wheel：AutoDL 访问不了 GitHub release，两台机器都从各自项目根的 wheels/ 取
+flash-attn = [
+    { path = "wheels/flash_attn-2.8.3+cu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl", extra = "gpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
 ]
 
 [tool.pytest.ini_options]
