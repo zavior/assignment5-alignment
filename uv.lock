@@ -93,6 +93,7 @@ dependencies = [
 [package.optional-dependencies]
 gpu = [
     { name = "alpaca-eval" },
+    { name = "bitsandbytes", marker = "sys_platform == 'linux'" },
     { name = "flash-attn", marker = "sys_platform == 'linux'" },
     { name = "torch", version = "2.10.0", source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }, marker = "sys_platform != 'linux'" },
     { name = "torch", version = "2.10.0+cu129", source = { url = "https://mirror.sjtu.edu.cn/pytorch-wheels/cu129/torch-2.10.0%2Bcu129-cp312-cp312-manylinux_2_28_x86_64.whl" }, marker = "sys_platform == 'linux'" },
@@ -107,6 +108,7 @@ plots = [
 requires-dist = [
     { name = "accelerate", specifier = ">=1.5.2" },
     { name = "alpaca-eval", marker = "extra == 'gpu'", specifier = ">=0.6.6" },
+    { name = "bitsandbytes", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'gpu'", specifier = ">=0.45.0" },
     { name = "flash-attn", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'gpu'", path = "wheels/flash_attn-2.8.3+cu12torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl" },
     { name = "math-verify", extras = ["antlr4-13-2"], specifier = ">=0.7.0" },
     { name = "modal", specifier = ">=1.1.0" },
@@ -235,6 +237,19 @@ source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
 sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/5a/b0/1367933a8532ee6ff8d63537de4f1177af4bff9f3e829baf7331f595bb24/attrs-25.3.0.tar.gz", hash = "sha256:75d7cefc7fb576747b2c81b4442d4d4a1ce0900973527c011d1030fd3bf4af1b", size = 812032, upload-time = "2025-03-13T11:10:22.779Z" }
 wheels = [
     { url = "https://pypi.tuna.tsinghua.edu.cn/packages/77/06/bb80f5f86020c4551da315d78b3ab75e8228f89f0162f2c3a819e407941a/attrs-25.3.0-py3-none-any.whl", hash = "sha256:427318ce031701fea540783410126f03899a97ffc6f61596ad581ac2e40e3bc3", size = 63815, upload-time = "2025-03-13T11:10:21.14Z" },
+]
+
+[[package]]
+name = "bitsandbytes"
+version = "0.51.0"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "packaging" },
+    { name = "torch", version = "2.10.0+cu129", source = { url = "https://mirror.sjtu.edu.cn/pytorch-wheels/cu129/torch-2.10.0%2Bcu129-cp312-cp312-manylinux_2_28_x86_64.whl" } },
+]
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/e8/15/89ced4ff66a257326286e1bc0e95066d880fb468c3d376dbbec6300745bf/bitsandbytes-0.51.0-py3-none-manylinux_2_24_x86_64.whl", hash = "sha256:9ba3e1fdb5744408447501cdd47f65a348fe32701f4e93dc15e4896bff678fe4", size = 50225216, upload-time = "2026-12-11T18:35:06.774Z" },
 ]
 
 [[package]]

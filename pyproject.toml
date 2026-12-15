@@ -30,6 +30,9 @@ gpu = [
     "flash-attn ; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "torch",
     "vllm==0.19.1 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    # grpo.py 用 bitsandbytes.optim.AdamW8bit。此前它是被 uv pip install 单独
+    # 装进 venv 的，不在 lock 里，所以任何一次 uv sync 都会把它剪掉。
+    "bitsandbytes>=0.45.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "wandb>=0.26.0",
 ]
 plots = [
