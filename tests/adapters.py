@@ -7,8 +7,9 @@ import torch
 from torch import Tensor
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
-from cs336_alignment.grpo import *
-
+from cs336_alignment.grpo import tokenize_prompt_and_output, get_response_log_probs, \
+    compute_rollout_rewards, compute_group_normalized_rewards, compute_policy_gradient_loss, \
+    aggregate_loss_across_microbatch, grpo_train_step
 
 def run_tokenize_prompt_and_output(
     prompt_strs: list[str],
@@ -350,6 +351,7 @@ def run_grpo_train_step(
         cliprange=cliprange,
         loss_normalization=loss_normalization,
         normalization_constant=normalization_constant,
+        run_pytest=True
     )
 
 

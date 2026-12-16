@@ -1,11 +1,11 @@
 import torch, time, argparse, os
 from cs336_alignment.checkpoint import get_model_and_tokenizer
 from cs336_alignment import drgrpo_grader
+from cs336_alignment.vllm_utils_single_gpu import VLLMServer
 from transformers import PreTrainedTokenizer, PreTrainedModel
 from torch.nn.utils.rnn import pad_sequence
 from typing import Callable, Literal
 import swanlab, logging, json, gc
-from vllm_utils_single_gpu import VLLMServer
 import numpy as np
 from bitsandbytes.optim import AdamW8bit
 from pathlib import Path
@@ -110,11 +110,17 @@ def compute_group_normalized_rewards(
 
     if baseline == "mean":
         out = group_reward - group_reward_mean
+    elif baseline == "none":
+        out = group_reward
     else:
         raise NotImplementedError
     
     if advantage_normalizer == "std":
         out = out / (group_reward_std + advantage_eps)
+    elif advantage_normalizer == "none":
+        pass
+    elif advantage_normalizer == "mean":
+        out = out / (group_reward_mean + advantage_eps)
     else:
         raise NotImplementedError
 
@@ -178,13 +184,13 @@ def aggregate_loss_across_microbatch(
     if loss_normalization == "constant":                      # ② 分支还是空的
         if normalization_constant is None:
             raise ValueError("normalization_constant is required when loss_normalization='constant'")
-        return (masked.sum(dim=-1) / normalization_constant).mean()
+        return masked.sum() / normalization_constant
 
     raise NotImplementedError(f"unknown loss_normalization: {loss_normalization}")   # ③
 
-def update_metadata_acc(key_prefix: str, metadata_acc: dict[str, float], metadata: dict[str, float], gradient_accumulation_steps: int, total_samples: int) -> None:
+def update_metadata_acc(key_prefix: str, metadata_acc: dict[str, float], metadata: dict[str, float], step: int, total: int) -> None:
     for k, v in metadata.items():
-        metadata_acc[f"{key_prefix}/{k}"] = v * gradient_accumulation_steps / total_samples + metadata_acc.get(f"{key_prefix}/{k}", 0.0)
+        metadata_acc[f"{key_prefix}/{k}"] = v * step / total + metadata_acc.get(f"{key_prefix}/{k}", 0.0)
 
 def grpo_train_step(     
     model: PreTrainedModel,     
@@ -207,9 +213,14 @@ def grpo_train_step(
     cliprange: float | None = None,     
     # Loss normalization     
     loss_normalization: Literal["sequence", "constant"] = "sequence",     
-    normalization_constant: int | None = None, ) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
-
+    normalization_constant: int | None = None, 
+    run_pytest:bool = False) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
+    # print(f"group_size: {group_size}, baseline: {baseline}, advantage_eps: {advantage_eps}, advantage_normalizer: {advantage_normalizer}, loss_normalization: {loss_normalization}, gradient_accumulation_steps: {gradient_accumulation_steps}, max_grad_norm: {max_grad_norm}")
     step_start_ts = time.time()
+
+    batch_size = len(repeated_prompts)
+    assert batch_size % gradient_accumulation_steps == 0, "The number of prompts must be divisible by the gradient accumulation steps."
+    microbatch_size = batch_size // gradient_accumulation_steps 
 
     # print(group_size, len(repeated_prompts), len(rollout_responses), len(repeated_ground_truths))
 
@@ -225,42 +236,60 @@ def grpo_train_step(
                                                         baseline=baseline, 
                                                         advantage_eps=advantage_eps, 
                                                         advantage_normalizer=advantage_normalizer)
-
     update_metadata_acc("group_normalized_reward", metadata_acc, metadata, 1, 1)
     # logging.debug(f"Group Normalized Rewards: {group_normalized_rewards.shape[0]}")
 
+    # 如果以后加了 KL 正则项或 entropy bonus，那部分梯度不依赖 advantage，"过滤是无损的"这个前提就不成立了，到时候过滤逻辑要跟着改。
+    # remove all zero group from group_normalized_rewards
+    all_zero_group = (group_normalized_rewards.view(-1, group_size) == 0).all(dim=-1)
+    if all_zero_group.any():
+        group_normalized_rewards = group_normalized_rewards.view(-1, group_size)[~all_zero_group].view(-1)
+        # remove all zero groups from the input data as well
+        repeated_prompts = [p for i, p in enumerate(repeated_prompts) if not all_zero_group[i // group_size]]
+        rollout_responses = [r for i, r in enumerate(rollout_responses) if not all_zero_group[i // group_size]]
+        repeated_ground_truths = [g for i, g in enumerate(repeated_ground_truths) if not all_zero_group[i // group_size]]
+        # TODO: old_probs should also be filtered to remove entries corresponding to all-zero groups
+
+    loss_acc = torch.tensor(0.0, device=model.device)
+    actual_batch_size = len(repeated_prompts)
+    if actual_batch_size == 0:
+        return (loss_acc, {})
+
     # {"input_ids": input_ids, "labels": labels, "response_mask": response_mask}
-    data = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
-    input_ids, labels, response_mask = data["input_ids"], data["labels"], data["response_mask"]
+    # data = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
+    # input_ids, labels, response_mask = data["input_ids"], data["labels"], data["response_mask"]
 
-    input_ids = input_ids.to(model.device)
-    labels = labels.to(model.device)
-    response_mask = response_mask.to(model.device)
+    # input_ids = input_ids.to(model.device)
+    # labels = labels.to(model.device)
+    # response_mask = response_mask.to(model.device)
 
-    assert len(repeated_prompts) % gradient_accumulation_steps == 0, "The number of prompts must be divisible by the gradient accumulation steps."
-    microbatch_size = len(repeated_prompts) // gradient_accumulation_steps 
 
     optimizer.zero_grad()
-    loss_acc = torch.tensor(0.0, device=model.device)
-    
     nll_sum  = torch.tensor(0.0, device=model.device)
     tok_sum  = torch.tensor(0,   device=model.device)
     
-    swanlab.log({"perf/step_prep_time": time.time() - step_start_ts})
+    if not run_pytest:
+        swanlab.log({"perf/step_prep_time": time.time() - step_start_ts})
 
     step_train_start_ts = time.time()
 
-    for i in range(0, len(repeated_prompts), microbatch_size):
+    for i in range(0, actual_batch_size, microbatch_size):
         microbatch_start_ts = time.time()
 
-        sl = slice(i, i + microbatch_size)
-        inputs_microbatch, rollout_microbatch, truth_microbatch = repeated_prompts[sl], rollout_responses[sl], repeated_ground_truths[sl]
-        input_ids_microbatch, labels_microbatch, response_mask_microbatch = input_ids[sl], labels[sl], response_mask[sl]
+        if i + microbatch_size > actual_batch_size:
+            sl = slice(i, actual_batch_size)
+            gradient_acc_step = actual_batch_size - i
+        else:
+            sl = slice(i, i + microbatch_size)
+            gradient_acc_step = microbatch_size
 
-        # {"log_probs" : log_probs, "token_entropy" : token_entropy}
+        inputs_microbatch, rollout_microbatch, truth_microbatch = repeated_prompts[sl], rollout_responses[sl], repeated_ground_truths[sl]
+        data = tokenize_prompt_and_output(inputs_microbatch, rollout_microbatch, tokenizer)
+        input_ids_microbatch, labels_microbatch, response_mask_microbatch = data["input_ids"], data["labels"], data["response_mask"]
+        
         input_ids_microbatch = input_ids_microbatch.to(model.device)
         labels_microbatch = labels_microbatch.to(model.device)
-        response_mask_microbatch = response_mask_microbatch.to(model.device)
+        response_mask_microbatch = response_mask_microbatch.to(model.device)    
 
         data_microbatch = get_response_log_probs(model, input_ids_microbatch, labels_microbatch, return_token_entropy=False)
         # logging.debug(f"Log Probs: mean={data_microbatch['log_probs'].mean():.4f}, std={data_microbatch['log_probs'].std():.4f}")
@@ -282,7 +311,7 @@ def grpo_train_step(
             cliprange=cliprange, 
             response_mask=response_mask_microbatch
         )
-        update_metadata_acc("policy_gradient_loss", metadata_acc, metadata, gradient_accumulation_steps, len(repeated_prompts))
+        update_metadata_acc("policy_gradient_loss", metadata_acc, metadata, gradient_acc_step, actual_batch_size)
         # logging.debug(f"Policy Gradient Loss: mean={loss.mean():.4f}, std={loss.std():.4f}")
 
         loss = aggregate_loss_across_microbatch(
@@ -293,11 +322,12 @@ def grpo_train_step(
         )
         # logging.debug(f"Aggregated Loss: mean={loss.mean():.4f}, std={loss.std():.4f}")
 
-        loss = loss / gradient_accumulation_steps
+        if loss_normalization == "sequence":
+            loss = loss * gradient_acc_step / actual_batch_size
         loss_acc += loss.detach() 
         loss.backward()
 
-        swanlab.log({"perf/microbatch_time": time.time() - microbatch_start_ts})
+        # swanlab.log({"perf/microbatch_time": time.time() - microbatch_start_ts})
 
     if max_grad_norm is not None:
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
@@ -307,9 +337,10 @@ def grpo_train_step(
 
     metadata_acc["entropy/token_mean"] = (nll_sum / tok_sum).item()
     logging.debug(f"Metadata Accumulated: {metadata_acc}")
-
-    swanlab.log({"perf/step_time": time.time() - step_start_ts})
-    swanlab.log({"perf/step_train_time": time.time() - step_train_start_ts})
+    
+    if not run_pytest:
+        swanlab.log({"perf/step_time": time.time() - step_start_ts})
+        swanlab.log({"perf/step_train_time": time.time() - step_train_start_ts})
 
     return (loss_acc, metadata_acc)
 
@@ -373,6 +404,7 @@ def save_checkpoint_and_evaluate(
 if __name__ == "__main__":
     #Use ArgParse to parse command-line arguments for configuration
     parser = argparse.ArgumentParser()
+    parser.add_argument("--algorithm", type=str, choices=["GRPO_seq", "GRPO_const", "Dr_GRPO", "RFT", "MaxRL"], help="Algorithm to use for training")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--n_train_examples", type=int, default=6400, help="Number of training examples")
     parser.add_argument("--n_val_examples", type=int, default=1024, help="Number of validation examples")
@@ -387,13 +419,14 @@ if __name__ == "__main__":
     parser.add_argument("--max_grad_norm", type=float, default=1.0, help="Max gradient norm")
     parser.add_argument("--model_id_or_dir", type=str, default="allenai/OLMo-2-0425-1B", help="Model ID or directory")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu", help="Device to use")
-    parser.add_argument("--prompt_template_type", type=str, default="r1_zero", choices=["r1_zero", "r1_zero_three_shot_gsm8k"], help="Prompt template type")
+    parser.add_argument("--prompt_template_type", type=str, default="r1_zero", choices=["question_only", "r1_zero", "r1_zero_three_shot_gsm8k"], help="Prompt template type")
     parser.add_argument("--vllm_max_model_len", type=int, default=2048, help="vLLM max model length")
     parser.add_argument("--vllm_enforce_eager", type=str, default="True", choices=["True", "False"], help="vLLM enforce eager")
-    parser.add_argument("--vllm_max_num_seqs", type=int, default=16, help="vLLM max num seqs")
+    parser.add_argument("--vllm_max_num_seqs", type=int, default=32, help="vLLM max num seqs")
     parser.add_argument("--optimizer_name", type=str, choices=["AdamW8bit", "AdamW",], default="AdamW8bit", help="Optimizer name")
 
     args = parser.parse_args()
+    algorithm = args.algorithm
     seed = args.seed
     n_train_examples = args.n_train_examples
     n_val_examples = args.n_val_examples
@@ -417,6 +450,32 @@ if __name__ == "__main__":
     assert rollout_batch_size % group_size == 0
     assert train_batch_size % gradient_accumulation_steps == 0
     assert train_batch_size >= group_size
+
+    # GRPO_constant: baseline = "mean" 、 advantage_normalizer = "std" 、loss_normalization = "constant" 
+    # Dr_GRPO: baseline = "mean" 、 advantage_normalizer = "none" 、loss_normalization = "constant" 
+    # RFT: baseline = "none" 、 advantage_normalizer = "none" 、loss_normalization = "constant" 
+    # MaxRL(使用常数归一化) : baseline = "mean" 、 advantage_normalizer = "mean" 、 loss_normalization = "constant
+    if algorithm == "GRPO_seq":
+        baseline = "mean"
+        advantage_normalizer = "std"
+        loss_normalization = "sequence"
+    elif algorithm == "GRPO_const":
+        baseline = "mean"
+        advantage_normalizer = "std"
+        loss_normalization = "constant"
+    elif algorithm == "Dr_GRPO":
+        baseline = "mean"
+        advantage_normalizer = "none"
+        loss_normalization = "constant"
+    elif algorithm == "RFT":
+        baseline = "none"
+        advantage_normalizer = "none"
+        loss_normalization = "constant"
+    elif algorithm == "MaxRL":
+        baseline = "mean"
+        advantage_normalizer = "mean"
+        loss_normalization = "constant"
+    normalization_constant = sampling_max_tokens * group_size * rollout_batch_size
 
     logging.info(f"Loading model and tokenizer for {model_id_or_dir} on device {device}...")
     model, tokenizer = get_model_and_tokenizer(model_id_or_dir, device)
@@ -493,7 +552,7 @@ if __name__ == "__main__":
 
 
     swanlab.init(project="cs336-alignment", 
-                name=f"grpo_{prompt_template_type}_{rollout_batch_size}_{train_batch_size}_{group_size}_{gradient_accumulation_steps}_{learning_rate}_{vllm_max_model_len}_{vllm_max_num_seqs}_{seed}", 
+                name=f"{algorithm}_{prompt_template_type}_{rollout_batch_size}_{train_batch_size}_{group_size}_{gradient_accumulation_steps}_{learning_rate}_{vllm_max_model_len}_{vllm_max_num_seqs}_{seed}", 
                 config={
                     "optimizer": optimizer_name,
                     "prompt_template_type": prompt_template_type,
@@ -571,14 +630,14 @@ if __name__ == "__main__":
             rollout_responses=rollout_responses,
             repeated_ground_truths=repeated_ground_truths,
             group_size=group_size,
-            baseline="mean",
+            baseline=baseline,
             advantage_eps=1e-6,
-            advantage_normalizer="std",
+            advantage_normalizer=advantage_normalizer,
             importance_reweighting_method="none", # on-policy, no clipping
             old_log_probs=None,
             cliprange=None,
-            loss_normalization="sequence",
-            normalization_constant=None
+            loss_normalization=loss_normalization,
+            normalization_constant=normalization_constant
         )
         logging.info(f"Completed GRPO training step {step + 1}/{num_rollout_steps}. Loss: {loss.item():.4f}")
 
