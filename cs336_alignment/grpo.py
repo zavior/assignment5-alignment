@@ -408,7 +408,7 @@ def save_checkpoint_and_evaluate(
 if __name__ == "__main__":
     #Use ArgParse to parse command-line arguments for configuration
     parser = argparse.ArgumentParser()
-    parser.add_argument("--algorithm", type=str, choices=["GRPO_seq", "GRPO_const", "Dr_GRPO", "RFT", "MaxRL"], help="Algorithm to use for training")
+    parser.add_argument("--algorithm", type=str, default="GRPO_seq", choices=["GRPO_seq", "GRPO_const", "Dr_GRPO", "RFT", "MaxRL"], help="Algorithm to use for training")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--n_train_examples", type=int, default=6400, help="Number of training examples")
     parser.add_argument("--n_val_examples", type=int, default=1024, help="Number of validation examples")
@@ -428,7 +428,8 @@ if __name__ == "__main__":
     parser.add_argument("--vllm_enforce_eager", type=str, default="True", choices=["True", "False"], help="vLLM enforce eager")
     parser.add_argument("--vllm_max_num_seqs", type=int, default=32, help="vLLM max num seqs")
     parser.add_argument("--optimizer_name", type=str, choices=["AdamW8bit", "AdamW",], default="AdamW8bit", help="Optimizer name")
-
+    parser.add_argument("--gradient_checkpointing_enable", type=str, default="True", choices=["True", "False"], help="Enable gradient checkpointing")
+    
     args = parser.parse_args()
     algorithm = args.algorithm
     seed = args.seed
@@ -448,6 +449,7 @@ if __name__ == "__main__":
     vllm_max_model_len = args.vllm_max_model_len
     vllm_enforce_eager = True if args.vllm_enforce_eager.lower() == "true" else False
     vllm_max_num_seqs = args.vllm_max_num_seqs
+    gradient_checkpointing_enable = True if args.gradient_checkpointing_enable.lower() == "true" else False
     device = args.device
     optimizer_name = args.optimizer_name
 
@@ -479,10 +481,10 @@ if __name__ == "__main__":
         baseline = "mean"
         advantage_normalizer = "mean"
         loss_normalization = "constant"
-    normalization_constant = sampling_max_tokens * group_size * rollout_batch_size
+    normalization_constant = sampling_max_tokens * rollout_batch_size
 
     logging.info(f"Loading model and tokenizer for {model_id_or_dir} on device {device}...")
-    model, tokenizer = get_model_and_tokenizer(model_id_or_dir, device)
+    model, tokenizer = get_model_and_tokenizer(model_id_or_dir, device, gradient_checkpointing_enable=gradient_checkpointing_enable)
 
     if optimizer_name == "AdamW":
         optimizer = torch.optim.AdamW(     
