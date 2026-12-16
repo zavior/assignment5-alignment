@@ -241,28 +241,37 @@ def grpo_train_step(
 
     # 如果以后加了 KL 正则项或 entropy bonus，那部分梯度不依赖 advantage，"过滤是无损的"这个前提就不成立了，到时候过滤逻辑要跟着改。
     # remove all zero group from group_normalized_rewards
-    all_zero_group = (group_normalized_rewards.view(-1, group_size) == 0).all(dim=-1)
+    group_normalized_rewards = group_normalized_rewards.to(model.device)
+    all_zero_group = (group_normalized_rewards.view(-1, group_size) == 0).all(dim=-1).to(model.device)
     if all_zero_group.any():
         group_normalized_rewards = group_normalized_rewards.view(-1, group_size)[~all_zero_group].view(-1)
+        if old_log_probs is not None:
+            T = old_log_probs.shape[-1]
+            old_log_probs = old_log_probs.reshape(-1, group_size, T)[~all_zero_group].reshape(-1, T)
         # remove all zero groups from the input data as well
         repeated_prompts = [p for i, p in enumerate(repeated_prompts) if not all_zero_group[i // group_size]]
         rollout_responses = [r for i, r in enumerate(rollout_responses) if not all_zero_group[i // group_size]]
         repeated_ground_truths = [g for i, g in enumerate(repeated_ground_truths) if not all_zero_group[i // group_size]]
-        # TODO: old_probs should also be filtered to remove entries corresponding to all-zero groups
-
+        
     loss_acc = torch.tensor(0.0, device=model.device)
     actual_batch_size = len(repeated_prompts)
     if actual_batch_size == 0:
-        return (loss_acc, {})
+        if not run_pytest:
+            swanlab.log({"train/skipped_step": 1})
+            swanlab.log({"perf/step_time": time.time() - step_start_ts})
+        return (loss_acc, metadata_acc)
 
     # {"input_ids": input_ids, "labels": labels, "response_mask": response_mask}
-    # data = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
-    # input_ids, labels, response_mask = data["input_ids"], data["labels"], data["response_mask"]
+    data = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
+    input_ids, labels, response_mask = data["input_ids"], data["labels"], data["response_mask"]
 
-    # input_ids = input_ids.to(model.device)
-    # labels = labels.to(model.device)
-    # response_mask = response_mask.to(model.device)
+    if old_log_probs is not None:
+        assert old_log_probs.shape[-1] >= response_mask.shape[-1], (old_log_probs.shape, response_mask.shape)
+        old_log_probs = old_log_probs[:, :response_mask.shape[-1]]
 
+    input_ids = input_ids.to(model.device)
+    labels = labels.to(model.device)
+    response_mask = response_mask.to(model.device)
 
     optimizer.zero_grad()
     nll_sum  = torch.tensor(0.0, device=model.device)
@@ -283,14 +292,9 @@ def grpo_train_step(
             sl = slice(i, i + microbatch_size)
             gradient_acc_step = microbatch_size
 
-        inputs_microbatch, rollout_microbatch, truth_microbatch = repeated_prompts[sl], rollout_responses[sl], repeated_ground_truths[sl]
-        data = tokenize_prompt_and_output(inputs_microbatch, rollout_microbatch, tokenizer)
-        input_ids_microbatch, labels_microbatch, response_mask_microbatch = data["input_ids"], data["labels"], data["response_mask"]
+        # inputs_microbatch, rollout_microbatch, truth_microbatch = repeated_prompts[sl], rollout_responses[sl], repeated_ground_truths[sl]
+        input_ids_microbatch, labels_microbatch, response_mask_microbatch = input_ids[sl], labels[sl], response_mask[sl]
         
-        input_ids_microbatch = input_ids_microbatch.to(model.device)
-        labels_microbatch = labels_microbatch.to(model.device)
-        response_mask_microbatch = response_mask_microbatch.to(model.device)    
-
         data_microbatch = get_response_log_probs(model, input_ids_microbatch, labels_microbatch, return_token_entropy=False)
         # logging.debug(f"Log Probs: mean={data_microbatch['log_probs'].mean():.4f}, std={data_microbatch['log_probs'].std():.4f}")
 
