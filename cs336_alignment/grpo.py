@@ -47,6 +47,8 @@ def get_response_log_probs(
 
     # log_softprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)  # B, L, V
     # log_probs = log_softprobs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+
+    # cross_entropy 内部做 fp32 log_softmax，比显式 materialize (B,L,V) 的 log_softmax 省一份显存
     log_probs = -F.cross_entropy(
                     logits.view(-1, logits.size(-1)),      # 不要 .float()
                     labels.reshape(-1),
@@ -56,7 +58,9 @@ def get_response_log_probs(
     out =  {"log_probs" : log_probs}
 
     if return_token_entropy:
-        out["token_entropy"] = -(log_softprobs.exp() * log_softprobs).sum(-1)
+        # 这条路要 materialize (B, L, V) 的 fp32 log_softmax，显存开销大，只在 debug 时开
+        token_logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
+        out["token_entropy"] = -(token_logprobs.exp() * token_logprobs).sum(-1)
     
     return out
 
@@ -149,6 +153,10 @@ def compute_policy_gradient_loss(
     old_log_probs: torch.Tensor | None = None,     
     cliprange: float | None = None,     
     response_mask: torch.Tensor | None = None, ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+
+    # print(raw_rewards_or_advantages.shape, policy_log_probs.shape, old_log_probs.shape if old_log_probs is not None else None)
+    # print((policy_log_probs - old_log_probs).abs().max().item())
+
     raw_rewards_or_advantages = raw_rewards_or_advantages.reshape(-1, 1)
 
     advantage = raw_rewards_or_advantages
@@ -157,12 +165,57 @@ def compute_policy_gradient_loss(
         loss = - advantage * policy_log_probs
         return (loss, {})
 
-    raise NotImplementedError
+    if importance_reweighting_method == "noclip":
+        if old_log_probs is None:
+            raise ValueError("old_log_probs is required when importance_reweighting_method='noclip'")
+        old_log_probs = old_log_probs.detach()
+        ratio = torch.exp(policy_log_probs - old_log_probs)
+        loss = - ratio * advantage
+        with torch.no_grad():
+            metadata = {
+                "ratio_mean": ratio.mean().item(),
+                "ratio_std": ratio.std().item(),
+            }
+        return (loss, metadata)
 
-    # ratio = policy_log_probs / old_log_probs
-    # clip_ratio = torch.min(torch.max(ratio, 1 - cliprange), 1 + cliprange)
-    # # kl_div = old_log_probs / policy_log_probs 
-    # touch.min(ratio * advantage, clip_ratio * advantage)
+    if importance_reweighting_method == "grpo":
+        if cliprange is None or old_log_probs is None:
+            raise ValueError("cliprange and old_log_probs are required when importance_reweighting_method='grpo'")
+        old_log_probs = old_log_probs.detach()
+        ratio = torch.exp(policy_log_probs - old_log_probs)
+        clip = torch.clamp(ratio, min = 1.0 - cliprange, max = 1.0 + cliprange)
+        loss = -torch.min(ratio * advantage, clip * advantage)
+        with torch.no_grad():
+            gradient_cut = ((ratio * advantage) > (clip * advantage))
+            metadata = {
+                "ratio_mean":     ratio.mean(),
+                "ratio_std":      ratio.std(),
+                "clip_frac":      gradient_cut.float().mean(),   # 真正被切掉梯度的比例
+                "clip_frac_high": (ratio > 1.0 + cliprange).float().mean(),
+                "clip_frac_low":  (ratio < 1.0 - cliprange).float().mean(),
+        }
+        return (loss, metadata)
+
+    if importance_reweighting_method == "gspo":
+        if cliprange is None or old_log_probs is None or response_mask is None:
+            raise ValueError("cliprange, old_log_probs, and response_mask are required when importance_reweighting_method='gspo'")
+        ratio = policy_log_probs - old_log_probs.detach()
+        ratio = torch.masked_fill(ratio, ~response_mask.bool(), 0.0)
+        len_seq = response_mask.bool().sum(dim=-1, keepdim=True).clamp(min=1)
+        ratio_per_seq = torch.exp(ratio.float().sum(dim=-1, keepdim=True) / len_seq)
+        clip = torch.clamp(ratio_per_seq, min = 1.0 - cliprange, max = 1.0 + cliprange)
+        loss = -torch.min(ratio_per_seq * advantage, clip * advantage)
+        loss = loss.expand(loss.size(0), response_mask.size(1))
+        with torch.no_grad():
+            gradient_cut = ((ratio_per_seq * advantage) > (clip * advantage))
+            metadata = {
+                "ratio_mean":     ratio_per_seq.mean(),
+                "ratio_std":      ratio_per_seq.std(),
+                "clip_frac":      gradient_cut.float().mean(),   # 真正被切掉梯度的比例
+                "clip_frac_high": (ratio_per_seq > 1.0 + cliprange).float().mean(),
+                "clip_frac_low":  (ratio_per_seq < 1.0 - cliprange).float().mean(),
+        }
+        return (loss, metadata)
 
 def aggregate_loss_across_microbatch(
     per_token_policy_gradient_loss: torch.Tensor,
@@ -174,7 +227,7 @@ def aggregate_loss_across_microbatch(
     masked = torch.where(mask.bool(), pt, torch.zeros_like(pt))
     # print("Masked Loss:", masked)
     if loss_normalization == "sequence":
-        n = mask.to(pt.dtype).sum(dim=-1).clamp(min=1.0)     # ① 防 0/0
+        n = mask.to(pt.dtype).sum(dim=-1).clamp(min=1)     # ① 防 0/0
         # print("Number of Tokens per Sequence:", n)
         tmp = masked.sum(dim=-1) / n
         # print("Loss per Sequence:", tmp)
@@ -339,7 +392,7 @@ def grpo_train_step(
     optimizer.step()
     optimizer.zero_grad()
 
-    metadata_acc["entropy/token_mean"] = (nll_sum / tok_sum).item()
+    metadata_acc["nll/token_mean"] = (nll_sum / tok_sum).item()   # token 级平均 NLL，不是熵
     logging.debug(f"Metadata Accumulated: {metadata_acc}")
     
     if not run_pytest:
@@ -348,41 +401,41 @@ def grpo_train_step(
 
     return (loss_acc, metadata_acc)
 
-def save_resumable(model, optimizer, step, path="checkpoints/latest"):
+def save_resumable(model, optimizer, rollout_step, path="checkpoints/latest"):
     """滚动覆盖的续跑点，只保留一份。"""
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(p / "model")
-    torch.save({"step": step, "optimizer": optimizer.state_dict()},
+    torch.save({"rollout_step": rollout_step, "optimizer": optimizer.state_dict()},
                p / "trainer_state.pt")
 
 def load_resumable(optimizer, path="checkpoints/latest"):
-    """返回已完成的 step 数；模型权重用 from_pretrained(path/'model') 加载。"""
+    """返回已完成的 rollout_step 数；模型权重用 from_pretrained(path/'model') 加载。"""
     # weights_only 在 torch 2.6+ 默认 True，优化器 state_dict 里有非张量对象，
     # 报错就把这个参数显式设为 False。
     state = torch.load(Path(path) / "trainer_state.pt", map_location="cpu")
     optimizer.load_state_dict(state["optimizer"])
-    return state["step"]
+    return state["rollout_step"]
 
 def save_checkpoint_and_evaluate(
     model: PreTrainedModel,
     optimizer: torch.optim.Optimizer, 
     seed: int, 
-    step: int,
+    rollout_step: int,
     server: VLLMServer,
     val_prompts: list[str],
     val_answers: list[str],
     reward_fn: Callable[[str, str], dict[str, float]]
 ):
-    logging.info(f"Saving model checkpoint at step {step}...")
-    # save_resumable(model, optimizer, step, path=f"checkpoints/grpo_step_{step}")
-    logging.info(f"Model checkpoint saved at step {step}.")
+    logging.info(f"Saving model checkpoint at rollout_step {rollout_step}...")
+    # save_resumable(model, optimizer, rollout_step, path=f"checkpoints/grpo_step_{rollout_step}")
+    logging.info(f"Model checkpoint saved at rollout_step {rollout_step}.")
 
     # Evaluate on validation set
-    logging.info(f"Evaluating on validation set at step {step}...")
+    logging.info(f"Evaluating on validation set at rollout_step {rollout_step}...")
     gc.collect(); torch.cuda.empty_cache()
     with server.staged_rollout() as stage:
-        if step:
+        if rollout_step:
             server.sync_policy_weights(model)
         stage.open_kv_cache()
 
@@ -398,17 +451,18 @@ def save_checkpoint_and_evaluate(
         val_responses = server.generate_completions(val_prompts, val_vllm_sampling_params)
         val_responses = [resp.text for resp in val_responses]
         assert len(val_responses) == len(val_answers), f"Expected {len(val_answers)} validation responses, but got {len(val_responses)}"
-    logging.info(f"Generated {len(val_responses)} validation responses at step {step}.")
+    logging.info(f"Generated {len(val_responses)} validation responses at rollout_step {rollout_step}.")
     val_rewards, val_metadata = compute_rollout_rewards(reward_fn, val_responses, val_answers)
     val_reward_mean = val_rewards.mean().item()
     val_metadata_rename = {f"validation/{k}": v for k, v in val_metadata.items()}
-    logging.info(f"Validation reward mean at step {step}: {val_reward_mean:.4f}")
-    swanlab.log({"validation_reward_mean": val_reward_mean, **val_metadata_rename}, step=step)
+    logging.info(f"Validation reward mean at rollout_step {rollout_step}: {val_reward_mean:.4f}")
+    swanlab.log({"validation_reward_mean": val_reward_mean, **val_metadata_rename}, rollout_step=rollout_step)
 
 if __name__ == "__main__":
     #Use ArgParse to parse command-line arguments for configuration
     parser = argparse.ArgumentParser()
     parser.add_argument("--algorithm", type=str, default="GRPO_seq", choices=["GRPO_seq", "GRPO_const", "Dr_GRPO", "RFT", "MaxRL"], help="Algorithm to use for training")
+    parser.add_argument("--importance_reweighting_method", type=str, default="none", choices=["none", "noclip", "grpo", "gspo"], help="Importance reweighting method")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--n_train_examples", type=int, default=6400, help="Number of training examples")
     parser.add_argument("--n_val_examples", type=int, default=1024, help="Number of validation examples")
@@ -429,9 +483,11 @@ if __name__ == "__main__":
     parser.add_argument("--vllm_max_num_seqs", type=int, default=32, help="vLLM max num seqs")
     parser.add_argument("--optimizer_name", type=str, choices=["AdamW8bit", "AdamW",], default="AdamW8bit", help="Optimizer name")
     parser.add_argument("--gradient_checkpointing_enable", type=str, default="True", choices=["True", "False"], help="Enable gradient checkpointing")
+    parser.add_argument("--cliprange", type=float, default=0.2, help="Clip range")
     
     args = parser.parse_args()
     algorithm = args.algorithm
+    importance_reweighting_method = args.importance_reweighting_method
     seed = args.seed
     n_train_examples = args.n_train_examples
     n_val_examples = args.n_val_examples
@@ -444,6 +500,7 @@ if __name__ == "__main__":
     sampling_temperature = args.sampling_temperature
     sampling_max_tokens = args.sampling_max_tokens
     max_grad_norm = args.max_grad_norm
+    cliprange = args.cliprange
     prompt_template_type = args.prompt_template_type
     model_id_or_dir = args.model_id_or_dir
     vllm_max_model_len = args.vllm_max_model_len
@@ -454,7 +511,10 @@ if __name__ == "__main__":
     optimizer_name = args.optimizer_name
 
     assert rollout_batch_size % group_size == 0
+    assert rollout_batch_size >= train_batch_size
+    assert rollout_batch_size % train_batch_size == 0, "Rollout batch size must be divisible by train batch size"
     assert train_batch_size % gradient_accumulation_steps == 0
+    assert train_batch_size % group_size == 0
     assert train_batch_size >= group_size
 
     # GRPO_constant: baseline = "mean" 、 advantage_normalizer = "std" 、loss_normalization = "constant" 
@@ -481,7 +541,13 @@ if __name__ == "__main__":
         baseline = "mean"
         advantage_normalizer = "mean"
         loss_normalization = "constant"
-    normalization_constant = sampling_max_tokens * rollout_batch_size
+    normalization_constant = sampling_max_tokens * train_batch_size
+
+    if rollout_batch_size > train_batch_size:
+        on_off_policy = "off-policy"
+        assert importance_reweighting_method != "none", "Off-policy training requires an importance reweighting method"
+    else:
+        on_off_policy = "on-policy"
 
     logging.info(f"Loading model and tokenizer for {model_id_or_dir} on device {device}...")
     model, tokenizer = get_model_and_tokenizer(model_id_or_dir, device, gradient_checkpointing_enable=gradient_checkpointing_enable)
@@ -557,9 +623,10 @@ if __name__ == "__main__":
     logging.info("vLLM server started successfully.")
 
 
-    swanlab.init(project="cs336-alignment", 
-                name=f"{algorithm}_{prompt_template_type}_{rollout_batch_size}_{train_batch_size}_{group_size}_{gradient_accumulation_steps}_{learning_rate}_{vllm_max_model_len}_{vllm_max_num_seqs}_{seed}", 
+    swanlab.init(project="cs336-alignment-offpolicy", 
+                name=f"{algorithm}_{on_off_policy}_{prompt_template_type}_{rollout_batch_size}_{train_batch_size}_{group_size}_{gradient_accumulation_steps}_{learning_rate}_{vllm_max_model_len}_{vllm_max_num_seqs}_{seed}", 
                 config={
+                    "on_off_policy": on_off_policy,
                     "optimizer": optimizer_name,
                     "prompt_template_type": prompt_template_type,
                     "n_train_examples": n_train_examples, 
@@ -583,24 +650,63 @@ if __name__ == "__main__":
                     }
     )
 
+    swanlab.define_metric("axis/*", hidden=True) 
+    swanlab.define_metric("raw_reward/*",               x_axis="axis/rollout_step")
+    swanlab.define_metric("group_normalized_reward/*",  x_axis="axis/rollout_step")
+    swanlab.define_metric("perf/*",                     x_axis="axis/rollout_step")
+
+
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
-    perm = rng.permutation(n_train_examples)          # 6400
 
     n_prompts_per_rollout_batch = rollout_batch_size // group_size  
-    logging.info(f"Rollout batch size: {rollout_batch_size}, Group size: {group_size}, Prompts per rollout batch: {n_prompts_per_rollout_batch}")
+    num_train_steps = rollout_batch_size // train_batch_size
 
-    for step in range(num_rollout_steps):
+    # 每个 epoch 重新洗一次牌，跨 epoch 不会越界成空切片。
+    # 默认配置 (200 * 32 == 6400) 下第一个 epoch 与原来的 perm 完全一致。
+    needed = num_rollout_steps * n_prompts_per_rollout_batch
+    perm = []
+    while len(perm) < needed:
+        perm.extend(rng.permutation(n_train_examples).tolist())
+    perm = perm[:needed]
+
+    # on-policy 下 ratio 恒为 1，各 importance reweighting 分支的梯度与 method="none" 完全等价，
+    # 所以可以跳过整整一次 rollout batch 的前向。
+    need_old_logp = (num_train_steps > 1) and (importance_reweighting_method != "none")
+    effective_irm = importance_reweighting_method if need_old_logp else "none"
+    if effective_irm != importance_reweighting_method:
+        logging.info(
+            f"on-policy (num_train_steps=1): skipping old_log_probs, "
+            f"importance_reweighting_method '{importance_reweighting_method}' -> 'none' (gradient-equivalent)"
+        )
+    logging.info(f"Rollout batch size: {rollout_batch_size}, train batch size: {train_batch_size}, num train steps: {num_train_steps}, Group size: {group_size}, Prompts per rollout batch: {n_prompts_per_rollout_batch}")
+    
+
+    save_checkpoint_and_evaluate_interval = 10
+    for rollout_step in range(num_rollout_steps):
+
+        if rollout_step % save_checkpoint_and_evaluate_interval == 0:
+            save_checkpoint_and_evaluate(
+                model=model,
+                optimizer=optimizer,
+                seed=seed,
+                rollout_step=rollout_step,
+                server=server,
+                val_prompts=val_prompts,
+                val_answers=val_answers,
+                reward_fn=reward_fn
+            )
+
         now_ts = time.time()
-        logging.info(f"Starting rollout step {step + 1}/{num_rollout_steps}...")
+        logging.info(f"Starting rollout rollout_step {rollout_step + 1}/{num_rollout_steps}...")
 
-        # Sample prompts and ground truths for the current step
-        sampled_prompts = [train_prompts[idx] for idx in perm[step * n_prompts_per_rollout_batch : (step + 1) * n_prompts_per_rollout_batch]]
-        sampled_ground_truths = [train_answers[idx] for idx in perm[step * n_prompts_per_rollout_batch : (step + 1) * n_prompts_per_rollout_batch]]
+        # Sample prompts and ground truths for the current rollout_step
+        sampled_prompts = [train_prompts[idx] for idx in perm[rollout_step * n_prompts_per_rollout_batch : (rollout_step + 1) * n_prompts_per_rollout_batch]]
+        sampled_ground_truths = [train_answers[idx] for idx in perm[rollout_step * n_prompts_per_rollout_batch : (rollout_step + 1) * n_prompts_per_rollout_batch]]
 
         gc.collect(); torch.cuda.empty_cache()
         with server.staged_rollout() as stage:
-            if step:
+            if rollout_step:
                 server.sync_policy_weights(model)
 
             stage.open_kv_cache()
@@ -609,58 +715,96 @@ if __name__ == "__main__":
                 "temperature": sampling_temperature,
                 "max_tokens": sampling_max_tokens,
                 "n": group_size, 
-                "seed": seed + step,  # Ensure different seeds for each rollout step
+                "seed": seed + rollout_step,  # Ensure different seeds for each rollout rollout_step
                 "stop": ["</answer>"],
                 "include_stop_str_in_output": True, 
             }
 
             rollout_responses = server.generate_completions(sampled_prompts, vllm_sampling_params)
             rollout_responses = [resp.text for resp in rollout_responses]
+            
             assert len(rollout_responses) == len(sampled_prompts) * group_size, f"Expected {len(sampled_prompts) * group_size} rollout responses, but got {len(rollout_responses)}"
-        logging.info(f"Generated {len(rollout_responses)} rollout responses for step {step + 1}/{num_rollout_steps}. Took {time.time() - now_ts:.2f} seconds.")
+        logging.info(f"Generated {len(rollout_responses)} rollout responses for rollout_step {rollout_step + 1}/{num_rollout_steps}. Took {time.time() - now_ts:.2f} seconds.")
 
-        swanlab.log({"perf/rollout_time": time.time() - now_ts}, step=step + 1)
+        swanlab.log({"perf/rollout_time": time.time() - now_ts}, step=rollout_step + 1)
 
         repeated_prompts = [p for p in sampled_prompts for _ in range(group_size)]
         repeated_ground_truths = [gt for gt in sampled_ground_truths for _ in range(group_size)]
 
-        # Perform a GRPO training step
-        loss, metadata = grpo_train_step(
-            model=model,
-            tokenizer=tokenizer,
-            optimizer=optimizer,
-            gradient_accumulation_steps=gradient_accumulation_steps,
-            max_grad_norm=max_grad_norm,
-            reward_fn=reward_fn,
-            repeated_prompts=repeated_prompts,
-            rollout_responses=rollout_responses,
-            repeated_ground_truths=repeated_ground_truths,
-            group_size=group_size,
-            baseline=baseline,
-            advantage_eps=1e-6,
-            advantage_normalizer=advantage_normalizer,
-            importance_reweighting_method="none", # on-policy, no clipping
-            old_log_probs=None,
-            cliprange=None,
-            loss_normalization=loss_normalization,
-            normalization_constant=normalization_constant
-        )
-        logging.info(f"Completed GRPO training step {step + 1}/{num_rollout_steps}. Loss: {loss.item():.4f}")
+        # Compute old log probabilities for the rollout responses if needed for importance reweighting.
+        # 必须对【整个 rollout batch】一次性 tokenize：这样所有行共享同一个 L_max，
+        # 后面 grpo_train_step 里按 train batch 重新 tokenize 得到的 L' 一定 <= 它，
+        # 右 padding 保证列对齐，直接 old_log_probs[:, :L'] 截断即可。
+        old_log_probs = None
+        if need_old_logp:
+            old_logp_ts = time.time()
+            logging.info(f"Computing old log probabilities for rollout_step {rollout_step + 1}/{num_rollout_steps}")
+
+            rollout_data = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
+            rollout_input_ids, rollout_labels = rollout_data["input_ids"], rollout_data["labels"]
+
+            # 用和训练一致的 microbatch 大小：整批 256 条做一次前向必然 OOM
+            old_logp_microbatch_size = train_batch_size // gradient_accumulation_steps
+            old_logp_chunks = []
+            # OLMo-2 的 dropout 为 0，train/eval 模式在数值上等价；显式切 eval 只是为了
+            # 万一换了带 dropout 的模型时，old 和 policy 两次前向不会拿到不同的 dropout mask。
+            model.eval()
+            with torch.no_grad():
+                for j in range(0, rollout_input_ids.size(0), old_logp_microbatch_size):
+                    mb = slice(j, min(j + old_logp_microbatch_size, rollout_input_ids.size(0)))
+                    mb_out = get_response_log_probs(
+                        model,
+                        rollout_input_ids[mb].to(model.device),
+                        rollout_labels[mb].to(model.device),
+                        return_token_entropy=False,
+                    )
+                    old_logp_chunks.append(mb_out["log_probs"].detach().float())
+            model.train()
+            # (rollout_batch_size, L_max_global - 1)，留在 GPU 上：256 x 2047 x fp32 只有 ~2MB，
+            # 而 grpo_train_step 里的 all_zero_group 掩码在 model.device 上，CPU 张量会被它索引炸掉。
+            old_log_probs = torch.cat(old_logp_chunks, dim=0)
+            del old_logp_chunks, rollout_data, rollout_input_ids, rollout_labels
+
+            logging.info(f"Computed old log probabilities for rollout_step {rollout_step + 1}/{num_rollout_steps}")
+            swanlab.log({"perf/old_log_probs_time": time.time() - old_logp_ts}, step=rollout_step + 1)
+
+        for train_step in range(num_train_steps):
+            logging.info(f"Starting GRPO training step {train_step + 1}/{num_train_steps}, rollout_step {rollout_step + 1}/{num_rollout_steps}")
+
+            sl = slice(train_step * train_batch_size, (train_step + 1) * train_batch_size)
+            # Perform a GRPO training rollout_step
+            batch_prompts = repeated_prompts[sl]
+            batch_rollout_responses = rollout_responses[sl]
+            batch_ground_truths = repeated_ground_truths[sl]
+
+            batch_old_log_probs = old_log_probs[sl] if need_old_logp else None
+
+            loss, metadata = grpo_train_step(
+                model=model,
+                tokenizer=tokenizer,
+                optimizer=optimizer,
+                gradient_accumulation_steps=gradient_accumulation_steps,
+                max_grad_norm=max_grad_norm,
+                reward_fn=reward_fn,
+                repeated_prompts=batch_prompts,
+                rollout_responses=batch_rollout_responses,
+                repeated_ground_truths=batch_ground_truths,
+                old_log_probs=batch_old_log_probs,
+                group_size=group_size,
+                baseline=baseline,
+                advantage_eps=1e-6,
+                advantage_normalizer=advantage_normalizer,
+                importance_reweighting_method=effective_irm,
+                cliprange=cliprange,
+                loss_normalization=loss_normalization,
+                normalization_constant=normalization_constant
+            )
+            logging.info(f"Completed GRPO training step {train_step + 1}/{num_train_steps}, rollout_step {rollout_step + 1}/{num_rollout_steps}. Loss: {loss.item():.4f}")
+            logging.info(f"Metadata for GRPO training step {train_step + 1}/{num_train_steps}, rollout_step {rollout_step + 1}/{num_rollout_steps}: {metadata}")
+        logging.info(f"Completed GRPO training rollout_step {rollout_step + 1}/{num_rollout_steps}")
 
         # Log metrics to Weights & Biases
-        swanlab.log({"loss": loss.item(), **metadata}, step=step + 1)
-
-        if (step + 1) % 10 == 0:
-            save_checkpoint_and_evaluate(
-                model=model,
-                optimizer=optimizer,
-                seed=seed,
-                step=step + 1,
-                server=server,
-                val_prompts=val_prompts,
-                val_answers=val_answers,
-                reward_fn=reward_fn
-            )
+        swanlab.log({"loss": loss.item(), **metadata}, rollout_step=rollout_step + 1)
 
     logging.info("GRPO training completed successfully.")
 
@@ -668,7 +812,7 @@ if __name__ == "__main__":
         model=model,
         optimizer=optimizer,
         seed=seed,
-        step=num_rollout_steps,
+        rollout_step=num_rollout_steps,
         server=server,
         val_prompts=val_prompts,
         val_answers=val_answers,
