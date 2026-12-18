@@ -13,3 +13,12 @@ export GPU_DEVICE=autodl
 # 注意 start_server 会为 ipc 设 VLLM_ALLOW_INSECURE_SERIALIZATION=1，
 # 因为 ipc 要通过 HTTP 传 pickle；只绑 127.0.0.1，单租户容器里风险有限。
 export WEIGHT_TRANSFER_BACKEND=ipc
+
+# vLLM 每次启动都会联网列一遍仓库文件树；hf-mirror 的 api 配额是全站
+# 共享的（5 分钟 1 万次），被别人打满时返回 429，vLLM 重试两轮后直接
+# 以退出码 1 结束 —— 2026-12-16 的 Dr_GRPO 验证 run 就是这么挂的
+# （同一批里 GRPO_const 也撞了 2 次，只是侥幸回退到了本地缓存）。
+# 模型已完整躺在 $HF_HOME 里，离线模式下根本不碰网络，也就没有配额。
+# 换新模型、第一次需要下载时，临时覆盖即可：
+#     HF_HUB_OFFLINE=0 ./sweep.sh
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"

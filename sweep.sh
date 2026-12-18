@@ -20,12 +20,11 @@ set -uo pipefail
 # swanlab 的 name 或 config 能区分它们，不然一夜跑完回来对不上号。
 # ============================================================================
 RUNS=(
-   "seqs16     | --vllm_max_num_seqs 16"
-   "seqs32     | --vllm_max_num_seqs 32"
-  # "eager-off  | --vllm_enforce_eager False"
-  #"lr3e-5     | --learning_rate 3e-5"
-  #"lr3e-6     | --learning_rate 3e-6"
-  #"3_shot     | --prompt_template_type r1_zero_three_shot_gsm8k"
+  "GRPO_seq_s42 | --algorithm GRPO_seq --num_rollout_steps 100 --prompt_template_type r1_zero --learning_rate 1e-5 --seed 42 --gradient_accumulation_steps 32 --gradient_checkpointing_enable False --vllm_enforce_eager False"
+  "GRPO_const_s42 | --algorithm GRPO_const --num_rollout_steps 100 --prompt_template_type r1_zero --learning_rate 1e-5 --seed 42 --gradient_accumulation_steps 32 --gradient_checkpointing_enable False --vllm_enforce_eager False"
+  "Dr_GRPO_s42 | --algorithm Dr_GRPO --num_rollout_steps 100 --prompt_template_type r1_zero --learning_rate 1e-5 --seed 42 --gradient_accumulation_steps 32 --gradient_checkpointing_enable False --vllm_enforce_eager False"
+  "MaxRL_s42 | --algorithm MaxRL --num_rollout_steps 100 --prompt_template_type r1_zero --learning_rate 1e-5 --seed 42 --gradient_accumulation_steps 32 --gradient_checkpointing_enable False --vllm_enforce_eager False"
+  "RFT_s42_200 | --algorithm RFT --num_rollout_steps 200 --prompt_template_type r1_zero --learning_rate 1e-5 --seed 42 --gradient_accumulation_steps 32 --gradient_checkpointing_enable False --vllm_enforce_eager False"
 )
 
 # ============================================================================
