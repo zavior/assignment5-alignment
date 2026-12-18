@@ -242,8 +242,17 @@ def aggregate_loss_across_microbatch(
     raise NotImplementedError(f"unknown loss_normalization: {loss_normalization}")   # ③
 
 def update_metadata_acc(key_prefix: str, metadata_acc: dict[str, float], metadata: dict[str, float], step: int, total: int) -> None:
+    """按 step/total 加权累加到 metadata_acc。
+
+    key_prefix 为空串时不加前缀（compute_group_normalized_rewards 的 key 自带 reward/ group/ 命名空间，
+    再套一层会变成三级前缀）。tensor 在这里统一落成 python 标量：grpo / gspo 分支返回的是
+    CUDA tensor，直接丢给 swanlab.log 既占显存也不一定能序列化。
+    """
     for k, v in metadata.items():
-        metadata_acc[f"{key_prefix}/{k}"] = v * step / total + metadata_acc.get(f"{key_prefix}/{k}", 0.0)
+        key = f"{key_prefix}/{k}" if key_prefix else k
+        if isinstance(v, torch.Tensor):
+            v = v.item()
+        metadata_acc[key] = v * step / total + metadata_acc.get(key, 0.0)
 
 def grpo_train_step(     
     model: PreTrainedModel,     
@@ -267,7 +276,8 @@ def grpo_train_step(
     # Loss normalization     
     loss_normalization: Literal["sequence", "constant"] = "sequence",     
     normalization_constant: int | None = None, 
-    run_pytest:bool = False) -> tuple[torch.Tensor, dict[str, torch.Tensor | float]]:
+    run_pytest: bool = False) -> tuple[torch.Tensor, dict[str, float]]:
+    # run_pytest 现在不再有作用（函数内已不调 swanlab），保留参数只为不破坏 pytest adapter 的调用签名。
     # print(f"group_size: {group_size}, baseline: {baseline}, advantage_eps: {advantage_eps}, advantage_normalizer: {advantage_normalizer}, loss_normalization: {loss_normalization}, gradient_accumulation_steps: {gradient_accumulation_steps}, max_grad_norm: {max_grad_norm}")
     step_start_ts = time.time()
 
@@ -281,7 +291,7 @@ def grpo_train_step(
     metadata_acc = {}
 
     raw_rewards, metadata = compute_rollout_rewards(reward_fn, rollout_responses, repeated_ground_truths)
-    update_metadata_acc("raw_reward", metadata_acc, metadata, 1, 1)
+    update_metadata_acc("rollout", metadata_acc, metadata, 1, 1)
     # logging.debug(f"Raw Rewards: {raw_rewards.shape[0]}")
 
     group_normalized_rewards, metadata = compute_group_normalized_rewards(raw_rewards, 
@@ -289,7 +299,7 @@ def grpo_train_step(
                                                         baseline=baseline, 
                                                         advantage_eps=advantage_eps, 
                                                         advantage_normalizer=advantage_normalizer)
-    update_metadata_acc("group_normalized_reward", metadata_acc, metadata, 1, 1)
+    update_metadata_acc("", metadata_acc, metadata, 1, 1)   # key 自带 reward/ group/ 命名空间
     # logging.debug(f"Group Normalized Rewards: {group_normalized_rewards.shape[0]}")
 
     # 如果以后加了 KL 正则项或 entropy bonus，那部分梯度不依赖 advantage，"过滤是无损的"这个前提就不成立了，到时候过滤逻辑要跟着改。
@@ -308,11 +318,14 @@ def grpo_train_step(
         
     loss_acc = torch.tensor(0.0, device=model.device)
     actual_batch_size = len(repeated_prompts)
+    metadata_acc["train/kept_frac"] = actual_batch_size / batch_size
     if actual_batch_size == 0:
-        if not run_pytest:
-            swanlab.log({"train/skipped_step": 1})
-            swanlab.log({"perf/step_time": time.time() - step_start_ts})
+        # 整个 train batch 的组全被过滤掉了：没有梯度可用，直接跳过这一步
+        metadata_acc["train/skipped"] = 1.0
+        metadata_acc["train/step_time"] = time.time() - step_start_ts
+        logging.warning("All groups had zero advantage, skipping this train step.")
         return (loss_acc, metadata_acc)
+    metadata_acc["train/skipped"] = 0.0
 
     # {"input_ids": input_ids, "labels": labels, "response_mask": response_mask}
     data = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
@@ -329,10 +342,8 @@ def grpo_train_step(
     optimizer.zero_grad()
     nll_sum  = torch.tensor(0.0, device=model.device)
     tok_sum  = torch.tensor(0,   device=model.device)
-    
-    if not run_pytest:
-        swanlab.log({"perf/step_prep_time": time.time() - step_start_ts})
 
+    metadata_acc["train/step_prep_time"] = time.time() - step_start_ts
     step_train_start_ts = time.time()
 
     for i in range(0, actual_batch_size, microbatch_size):
@@ -368,7 +379,7 @@ def grpo_train_step(
             cliprange=cliprange, 
             response_mask=response_mask_microbatch
         )
-        update_metadata_acc("policy_gradient_loss", metadata_acc, metadata, gradient_acc_step, actual_batch_size)
+        update_metadata_acc("train", metadata_acc, metadata, gradient_acc_step, actual_batch_size)
         # logging.debug(f"Policy Gradient Loss: mean={loss.mean():.4f}, std={loss.std():.4f}")
 
         loss = aggregate_loss_across_microbatch(
@@ -387,17 +398,16 @@ def grpo_train_step(
         # swanlab.log({"perf/microbatch_time": time.time() - microbatch_start_ts})
 
     if max_grad_norm is not None:
+        # clip_grad_norm_ 返回的是裁剪【前】的范数，正是想记录的那个
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-        metadata_acc["grad_norm"] = grad_norm.item()
+        metadata_acc["train/grad_norm"] = grad_norm.item()
     optimizer.step()
     optimizer.zero_grad()
 
-    metadata_acc["nll/token_mean"] = (nll_sum / tok_sum).item()   # token 级平均 NLL，不是熵
+    metadata_acc["train/nll_token_mean"] = (nll_sum / tok_sum).item()   # token 级平均 NLL，不是熵
+    metadata_acc["train/step_train_time"] = time.time() - step_train_start_ts
+    metadata_acc["train/step_time"] = time.time() - step_start_ts
     logging.debug(f"Metadata Accumulated: {metadata_acc}")
-    
-    if not run_pytest:
-        swanlab.log({"perf/step_time": time.time() - step_start_ts})
-        swanlab.log({"perf/step_train_time": time.time() - step_train_start_ts})
 
     return (loss_acc, metadata_acc)
 
@@ -425,8 +435,12 @@ def save_checkpoint_and_evaluate(
     server: VLLMServer,
     val_prompts: list[str],
     val_answers: list[str],
-    reward_fn: Callable[[str, str], dict[str, float]]
+    reward_fn: Callable[[str, str], dict[str, float]],
+    sampling_max_tokens: int,
+    global_step: int,
+    axis: dict[str, int],
 ):
+    eval_start_ts = time.time()
     logging.info(f"Saving model checkpoint at rollout_step {rollout_step}...")
     # save_resumable(model, optimizer, rollout_step, path=f"checkpoints/grpo_step_{rollout_step}")
     logging.info(f"Model checkpoint saved at rollout_step {rollout_step}.")
@@ -454,9 +468,16 @@ def save_checkpoint_and_evaluate(
     logging.info(f"Generated {len(val_responses)} validation responses at rollout_step {rollout_step}.")
     val_rewards, val_metadata = compute_rollout_rewards(reward_fn, val_responses, val_answers)
     val_reward_mean = val_rewards.mean().item()
-    val_metadata_rename = {f"validation/{k}": v for k, v in val_metadata.items()}
-    logging.info(f"Validation reward mean at rollout_step {rollout_step}: {val_reward_mean:.4f}")
-    swanlab.log({"validation_reward_mean": val_reward_mean, **val_metadata_rename}, rollout_step=rollout_step)
+    val_payload = {f"eval/{k}": (v.item() if isinstance(v, torch.Tensor) else v)
+                   for k, v in val_metadata.items()}
+    val_payload["eval/reward_mean"] = val_reward_mean
+    val_payload["perf/eval_time"] = time.time() - eval_start_ts
+    logging.info(
+        f"Validation at rollout_step {rollout_step}: reward_mean={val_reward_mean:.4f}, "
+        f"n={len(val_responses)}, took {time.time() - eval_start_ts:.1f}s"
+    )
+    # eval 和 train 挂在同一个 global_step 上，两条曲线在同一个 rollout 上对齐
+    swanlab.log({**axis, **val_payload}, step=global_step)
 
 if __name__ == "__main__":
     #Use ArgParse to parse command-line arguments for configuration
@@ -650,10 +671,14 @@ if __name__ == "__main__":
                     }
     )
 
-    swanlab.define_metric("axis/*", hidden=True) 
-    swanlab.define_metric("raw_reward/*",               x_axis="axis/rollout_step")
-    swanlab.define_metric("group_normalized_reward/*",  x_axis="axis/rollout_step")
-    swanlab.define_metric("perf/*",                     x_axis="axis/rollout_step")
+    # native step = 全局 optimizer step（单调递增、不回写），train/* 就按它画。
+    # rollout 粒度的指标改挂 axis/rollout_step：两个 run 的 rollout_batch_size 相同，
+    # 所以 rollout_step 正比于生成的样本数，才是 on/off-policy 公平对比的横轴
+    # （optimizer step 在 off-policy 下会多出 num_train_steps 倍）。
+    # 注意 define_metric 的 glob 只支持单个结尾 *，且必须在该指标第一次 log 之前调用。
+    swanlab.define_metric("axis/*", hidden=True)
+    for _group in ("rollout/*", "reward/*", "group/*", "perf/*", "eval/*"):
+        swanlab.define_metric(_group, x_axis="axis/rollout_step")
 
 
     rng = np.random.default_rng(seed)
@@ -679,11 +704,34 @@ if __name__ == "__main__":
             f"on-policy (num_train_steps=1): skipping old_log_probs, "
             f"importance_reweighting_method '{importance_reweighting_method}' -> 'none' (gradient-equivalent)"
         )
-    logging.info(f"Rollout batch size: {rollout_batch_size}, train batch size: {train_batch_size}, num train steps: {num_train_steps}, Group size: {group_size}, Prompts per rollout batch: {n_prompts_per_rollout_batch}")
+    logging.info(
+        f"[config] algorithm={algorithm} ({on_off_policy}) baseline={baseline} "
+        f"advantage_normalizer={advantage_normalizer} loss_normalization={loss_normalization} "
+        f"normalization_constant={normalization_constant}"
+    )
+    logging.info(
+        f"[config] rollout_batch_size={rollout_batch_size} train_batch_size={train_batch_size} "
+        f"num_train_steps={num_train_steps} group_size={group_size} "
+        f"n_prompts_per_rollout_batch={n_prompts_per_rollout_batch} "
+        f"gradient_accumulation_steps={gradient_accumulation_steps} "
+        f"microbatch_size={train_batch_size // gradient_accumulation_steps} "
+        f"importance_reweighting_method={importance_reweighting_method} -> {effective_irm}"
+    )
     
 
     save_checkpoint_and_evaluate_interval = 10
+
+    def make_axis(rs: int) -> dict[str, int]:
+        """所有 log 都带上这三个轴，图可以在 UI 里随时换横轴。"""
+        return {
+            "axis/rollout_step": rs,
+            "axis/samples":      rs * rollout_batch_size,
+            "axis/global_step":  rs * num_train_steps,
+        }
+
     for rollout_step in range(num_rollout_steps):
+        axis = make_axis(rollout_step)
+        rollout_first_global_step = rollout_step * num_train_steps
 
         if rollout_step % save_checkpoint_and_evaluate_interval == 0:
             save_checkpoint_and_evaluate(
@@ -694,7 +742,10 @@ if __name__ == "__main__":
                 server=server,
                 val_prompts=val_prompts,
                 val_answers=val_answers,
-                reward_fn=reward_fn
+                reward_fn=reward_fn,
+                sampling_max_tokens=sampling_max_tokens,
+                global_step=rollout_first_global_step,
+                axis=axis,
             )
 
         now_ts = time.time()
@@ -724,9 +775,8 @@ if __name__ == "__main__":
             rollout_responses = [resp.text for resp in rollout_responses]
             
             assert len(rollout_responses) == len(sampled_prompts) * group_size, f"Expected {len(sampled_prompts) * group_size} rollout responses, but got {len(rollout_responses)}"
-        logging.info(f"Generated {len(rollout_responses)} rollout responses for rollout_step {rollout_step + 1}/{num_rollout_steps}. Took {time.time() - now_ts:.2f} seconds.")
-
-        swanlab.log({"perf/rollout_time": time.time() - now_ts}, step=rollout_step + 1)
+        rollout_time = time.time() - now_ts
+        logging.info(f"Generated {len(rollout_responses)} rollout responses for rollout_step {rollout_step + 1}/{num_rollout_steps}. Took {rollout_time:.2f} seconds.")
 
         repeated_prompts = [p for p in sampled_prompts for _ in range(group_size)]
         repeated_ground_truths = [gt for gt in sampled_ground_truths for _ in range(group_size)]
@@ -736,6 +786,7 @@ if __name__ == "__main__":
         # 后面 grpo_train_step 里按 train batch 重新 tokenize 得到的 L' 一定 <= 它，
         # 右 padding 保证列对齐，直接 old_log_probs[:, :L'] 截断即可。
         old_log_probs = None
+        old_log_probs_time = 0.0     # on-policy 下这一步被跳过，记 0 以免 UnboundLocalError
         if need_old_logp:
             old_logp_ts = time.time()
             logging.info(f"Computing old log probabilities for rollout_step {rollout_step + 1}/{num_rollout_steps}")
@@ -765,8 +816,18 @@ if __name__ == "__main__":
             old_log_probs = torch.cat(old_logp_chunks, dim=0)
             del old_logp_chunks, rollout_data, rollout_input_ids, rollout_labels
 
-            logging.info(f"Computed old log probabilities for rollout_step {rollout_step + 1}/{num_rollout_steps}")
-            swanlab.log({"perf/old_log_probs_time": time.time() - old_logp_ts}, step=rollout_step + 1)
+            old_log_probs_time = time.time() - old_logp_ts
+            logging.info(
+                f"Computed old log probabilities for rollout_step {rollout_step + 1}/{num_rollout_steps}, "
+                f"shape={tuple(old_log_probs.shape)}, took {old_log_probs_time:.2f}s"
+            )
+
+        # rollout 级指标：挂在这个 rollout 的第一个 global step 上
+        swanlab.log({
+            **axis,
+            "perf/rollout_time": rollout_time,
+            "perf/old_log_probs_time": old_log_probs_time,
+        }, step=rollout_first_global_step)
 
         for train_step in range(num_train_steps):
             logging.info(f"Starting GRPO training step {train_step + 1}/{num_train_steps}, rollout_step {rollout_step + 1}/{num_rollout_steps}")
@@ -778,6 +839,7 @@ if __name__ == "__main__":
             batch_ground_truths = repeated_ground_truths[sl]
 
             batch_old_log_probs = old_log_probs[sl] if need_old_logp else None
+            global_step = rollout_first_global_step + train_step
 
             loss, metadata = grpo_train_step(
                 model=model,
@@ -799,14 +861,21 @@ if __name__ == "__main__":
                 loss_normalization=loss_normalization,
                 normalization_constant=normalization_constant
             )
-            logging.info(f"Completed GRPO training step {train_step + 1}/{num_train_steps}, rollout_step {rollout_step + 1}/{num_rollout_steps}. Loss: {loss.item():.4f}")
-            logging.info(f"Metadata for GRPO training step {train_step + 1}/{num_train_steps}, rollout_step {rollout_step + 1}/{num_rollout_steps}: {metadata}")
+            # 每个 train step 一个点：off-policy 下能直接看出第 2、3 个 train step 上
+            # train/clip_frac、train/ratio_std 是不是抬起来了
+            swanlab.log({**axis, "train/loss": loss.item(), **metadata}, step=global_step)
+
+            logging.info(
+                f"Completed GRPO training step {train_step + 1}/{num_train_steps}, "
+                f"rollout_step {rollout_step + 1}/{num_rollout_steps} (global_step {global_step}). "
+                f"loss={loss.item():.4f}, reward={metadata.get('rollout/reward_mean', float('nan')):.3f}, "
+                f"kept={metadata.get('train/kept_frac', float('nan')):.2f}, "
+                f"grad_norm={metadata.get('train/grad_norm', float('nan')):.3f}"
+            )
+            logging.debug(f"Full metadata: { {k: round(v, 5) for k, v in metadata.items()} }")
         logging.info(f"Completed GRPO training rollout_step {rollout_step + 1}/{num_rollout_steps}")
 
-        # Log metrics to Weights & Biases
-        swanlab.log({"loss": loss.item(), **metadata}, rollout_step=rollout_step + 1)
-
-    logging.info("GRPO training completed successfully.")
+    logging.info("GRPO training completed successfully. Running final evaluation...")
 
     save_checkpoint_and_evaluate(
         model=model,
@@ -816,7 +885,10 @@ if __name__ == "__main__":
         server=server,
         val_prompts=val_prompts,
         val_answers=val_answers,
-        reward_fn=reward_fn
+        reward_fn=reward_fn,
+        sampling_max_tokens=sampling_max_tokens,
+        global_step=num_rollout_steps * num_train_steps,
+        axis=make_axis(num_rollout_steps),
     )
 
     swanlab.finish()
